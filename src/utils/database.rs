@@ -14,8 +14,8 @@ pub const APPDATA_DB: &str = "application_data.db";
 /// Ensures that database table creation logic runs only once.
 static DB_INIT: Once = Once::new();
 
-/// How many songs are kept in each guild's history. Older ones are deleted whenever a
-/// new one is recorded.
+/// How many songs are kept in each guild's history. Older ones are deleted whenever
+/// new ones are recorded.
 #[cfg(feature = "music")]
 pub const SONG_HISTORY_LIMIT: usize = 100;
 
@@ -35,7 +35,7 @@ pub struct UserPreference {
 pub struct SongHistoryEntry {
     /// The title of the song.
     pub title: String,
-    /// The URL the song was played from, if known.
+    /// The URL the song is played from, if known.
     pub url: Option<String>,
     /// The length of the song in seconds, if known.
     pub duration_secs: Option<u64>,
@@ -45,8 +45,12 @@ pub struct SongHistoryEntry {
     /// The requester's name when the song was requested (may become outdated), or a
     /// label such as "Autoplay".
     pub requester_name: Option<String>,
-    /// When the song started playing, in seconds since the Unix epoch.
-    pub played_at: i64,
+    /// When the song was requested (added to the queue), in seconds since the Unix epoch.
+    ///
+    /// Stored in the `played_at` column, which keeps the name it was created with: rows
+    /// written before songs were recorded at request time hold the time the song started
+    /// playing instead.
+    pub requested_at: i64,
 }
 
 /// Initializes the database by ensuring the necessary tables are created.
@@ -99,6 +103,9 @@ fn create_tables() -> SqlResult<()> {
 ///
 /// Rows are ordered by `id`, which only ever grows, so "newest first" does not depend
 /// on the system clock. The index serves both the per-guild listing and the pruning.
+///
+/// `played_at` holds the time the song was requested; see
+/// [`SongHistoryEntry::requested_at`] for why the column is not named after that.
 #[cfg(feature = "music")]
 fn create_song_history_table(conn: &Connection) -> SqlResult<()> {
     conn.execute(
@@ -206,13 +213,17 @@ pub fn get_autoplay_setting(guild_id: GuildId) -> bool {
     false
 }
 
-/// Adds a song to a guild's history and deletes that guild's entries beyond the newest
-/// [`SONG_HISTORY_LIMIT`].
+/// Adds the songs of one request to a guild's history and deletes that guild's entries
+/// beyond the newest [`SONG_HISTORY_LIMIT`].
+///
+/// `entries` must be in the order the songs were added to the queue: the last one
+/// becomes the newest entry of the history. They are written together, so a playlist is
+/// stored whole and in order, or not at all.
 #[cfg(feature = "music")]
-pub fn record_song_played(guild_id: GuildId, entry: &SongHistoryEntry) -> SqlResult<()> {
+pub fn record_songs_requested(guild_id: GuildId, entries: &[SongHistoryEntry]) -> SqlResult<()> {
     // Open database connection.
     let mut conn = Connection::open(APPDATA_DB)?;
-    insert_song_history(&mut conn, guild_id, entry)
+    insert_song_history(&mut conn, guild_id, entries)
 }
 
 /// Retrieves a guild's song history, newest first. Holds at most [`SONG_HISTORY_LIMIT`]
@@ -224,31 +235,41 @@ pub fn get_song_history(guild_id: GuildId) -> SqlResult<Vec<SongHistoryEntry>> {
     select_song_history(&conn, guild_id)
 }
 
-/// Inserts a history entry for a guild and prunes that guild's oldest entries, on the
-/// given connection. Both happen in one transaction, so the history is never left over
-/// the limit and a failed prune does not leave a half-applied change.
+/// Inserts history entries for a guild, in the order given, and prunes that guild's
+/// oldest entries, on the given connection. Everything happens in one transaction, so
+/// entries of one request are never interleaved with another's, the history is never
+/// left over the limit and a failure does not leave a half-applied change.
 #[cfg(feature = "music")]
 fn insert_song_history(
     conn: &mut Connection,
     guild_id: GuildId,
-    entry: &SongHistoryEntry,
+    entries: &[SongHistoryEntry],
 ) -> SqlResult<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+
     let tx = conn.transaction()?;
 
-    tx.execute(
-        "INSERT INTO song_history
-            (guild_id, title, url, duration_secs, requester_id, requester_name, played_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
-            guild_id.get(),
-            entry.title,
-            entry.url,
-            entry.duration_secs,
-            entry.requester_id,
-            entry.requester_name,
-            entry.played_at,
-        ],
-    )?;
+    {
+        let mut insert = tx.prepare(
+            "INSERT INTO song_history
+                (guild_id, title, url, duration_secs, requester_id, requester_name, played_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+
+        for entry in entries {
+            insert.execute(params![
+                guild_id.get(),
+                entry.title,
+                entry.url,
+                entry.duration_secs,
+                entry.requester_id,
+                entry.requester_name,
+                entry.requested_at,
+            ])?;
+        }
+    }
 
     // Keep only this guild's newest entries.
     tx.execute(
@@ -281,7 +302,7 @@ fn select_song_history(conn: &Connection, guild_id: GuildId) -> SqlResult<Vec<So
             duration_secs: row.get(2)?,
             requester_id: row.get(3)?,
             requester_name: row.get(4)?,
-            played_at: row.get(5)?,
+            requested_at: row.get(5)?,
         })
     })?;
 
@@ -326,14 +347,14 @@ mod tests {
 
     /// Test helper: a history entry with every optional column filled in.
     #[cfg(feature = "music")]
-    fn history_entry(title: &str, played_at: i64) -> SongHistoryEntry {
+    fn history_entry(title: &str, requested_at: i64) -> SongHistoryEntry {
         SongHistoryEntry {
             title: title.to_string(),
             url: Some(format!("https://youtu.be/{title}")),
             duration_secs: Some(215),
             requester_id: Some(123456789012345678),
             requester_name: Some("testuser".to_string()),
-            played_at,
+            requested_at,
         }
     }
 
@@ -478,7 +499,7 @@ mod tests {
             duration_secs: None,
             requester_id: None,
             requester_name: None,
-            played_at: 1_700_000_100,
+            requested_at: 1_700_000_100,
         };
         let third = SongHistoryEntry {
             requester_id: None,
@@ -487,7 +508,8 @@ mod tests {
         };
 
         for entry in [&first, &second, &third] {
-            insert_song_history(&mut conn, guild_id, entry).expect("Failed to insert entry");
+            insert_song_history(&mut conn, guild_id, std::slice::from_ref(entry))
+                .expect("Failed to insert entry");
         }
 
         let history = select_song_history(&conn, guild_id).expect("Failed to read history");
@@ -497,12 +519,12 @@ mod tests {
     /// Tests that the newest entry comes first even when the clock went backwards.
     #[cfg(feature = "music")]
     #[test]
-    fn test_song_history_order_ignores_played_at() {
+    fn test_song_history_order_ignores_requested_at() {
         let mut conn = setup_db();
         let guild_id = GuildId::new(111222333);
 
-        insert_song_history(&mut conn, guild_id, &history_entry("earlier", 2_000)).unwrap();
-        insert_song_history(&mut conn, guild_id, &history_entry("later", 1_000)).unwrap();
+        insert_song_history(&mut conn, guild_id, &[history_entry("earlier", 2_000)]).unwrap();
+        insert_song_history(&mut conn, guild_id, &[history_entry("later", 1_000)]).unwrap();
 
         let history = select_song_history(&conn, guild_id).unwrap();
         let titles: Vec<&str> = history.iter().map(|e| e.title.as_str()).collect();
@@ -521,7 +543,7 @@ mod tests {
             insert_song_history(
                 &mut conn,
                 guild_id,
-                &history_entry(&format!("song{i}"), i as i64),
+                &[history_entry(&format!("song{i}"), i as i64)],
             )
             .expect("Failed to insert entry");
         }
@@ -539,6 +561,105 @@ mod tests {
         assert_eq!(stored, SONG_HISTORY_LIMIT);
     }
 
+    /// Tests that the songs of one request (a playlist) are each stored once, in queue
+    /// order: read back newest first, the playlist's last track leads.
+    #[cfg(feature = "music")]
+    #[test]
+    fn test_song_history_batch_is_stored_once_in_queue_order() {
+        let mut conn = setup_db();
+        let guild_id = GuildId::new(111222333);
+
+        insert_song_history(&mut conn, guild_id, &[history_entry("before", 1)]).unwrap();
+
+        // One request time for the whole playlist: the order must come from the batch.
+        let playlist: Vec<SongHistoryEntry> = (1..=5)
+            .map(|i| history_entry(&format!("track{i}"), 1_700_000_000))
+            .collect();
+        insert_song_history(&mut conn, guild_id, &playlist).expect("Failed to insert batch");
+
+        let history = select_song_history(&conn, guild_id).expect("Failed to read history");
+        let titles: Vec<&str> = history.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["track5", "track4", "track3", "track2", "track1", "before"]
+        );
+    }
+
+    /// Tests that a playlist longer than the limit is pruned once, keeping its last tracks.
+    #[cfg(feature = "music")]
+    #[test]
+    fn test_song_history_batch_beyond_limit_keeps_its_newest() {
+        let mut conn = setup_db();
+        let guild_id = GuildId::new(111222333);
+        let other_guild = GuildId::new(444555666);
+        let total = SONG_HISTORY_LIMIT + 5;
+
+        insert_song_history(&mut conn, other_guild, &[history_entry("other", 1)]).unwrap();
+        insert_song_history(&mut conn, guild_id, &[history_entry("before", 1)]).unwrap();
+
+        let playlist: Vec<SongHistoryEntry> = (0..total)
+            .map(|i| history_entry(&format!("track{i}"), 2))
+            .collect();
+        insert_song_history(&mut conn, guild_id, &playlist).expect("Failed to insert batch");
+
+        let history = select_song_history(&conn, guild_id).expect("Failed to read history");
+        assert_eq!(history.len(), SONG_HISTORY_LIMIT);
+        assert_eq!(
+            history.first().unwrap().title,
+            format!("track{}", total - 1)
+        );
+        assert_eq!(history.last().unwrap().title, "track5");
+
+        // The other guild's history is untouched, and nothing beyond the limit is stored.
+        assert_eq!(select_song_history(&conn, other_guild).unwrap().len(), 1);
+        let stored: usize = conn
+            .query_row("SELECT COUNT(*) FROM song_history", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stored, SONG_HISTORY_LIMIT + 1);
+    }
+
+    /// Tests that a request that queued nothing leaves the history alone.
+    #[cfg(feature = "music")]
+    #[test]
+    fn test_song_history_empty_batch_changes_nothing() {
+        let mut conn = setup_db();
+        let guild_id = GuildId::new(111222333);
+
+        insert_song_history(&mut conn, guild_id, &[history_entry("kept", 1)]).unwrap();
+        insert_song_history(&mut conn, guild_id, &[]).expect("Empty batch should succeed");
+
+        assert_eq!(
+            select_song_history(&conn, guild_id).unwrap(),
+            vec![history_entry("kept", 1)]
+        );
+    }
+
+    /// Tests that a batch is all-or-nothing: if one entry cannot be stored, none are.
+    #[cfg(feature = "music")]
+    #[test]
+    fn test_song_history_failed_batch_stores_nothing() {
+        let mut conn = setup_db();
+        let guild_id = GuildId::new(111222333);
+
+        // Make the second insert of the batch fail.
+        conn.execute(
+            "CREATE TRIGGER reject_bad BEFORE INSERT ON song_history
+                WHEN NEW.title = 'bad'
+                BEGIN SELECT RAISE(ABORT, 'rejected'); END",
+            [],
+        )
+        .unwrap();
+
+        let batch = [
+            history_entry("good", 1),
+            history_entry("bad", 1),
+            history_entry("never reached", 1),
+        ];
+        assert!(insert_song_history(&mut conn, guild_id, &batch).is_err());
+
+        assert!(select_song_history(&conn, guild_id).unwrap().is_empty());
+    }
+
     /// Tests that each guild has its own history and its own cap.
     #[cfg(feature = "music")]
     #[test]
@@ -548,13 +669,13 @@ mod tests {
         let quiet_guild = GuildId::new(444555666);
         let empty_guild = GuildId::new(777888999);
 
-        insert_song_history(&mut conn, quiet_guild, &history_entry("quiet", 1)).unwrap();
+        insert_song_history(&mut conn, quiet_guild, &[history_entry("quiet", 1)]).unwrap();
         // Filling one guild past the limit must not prune another guild's entries.
         for i in 0..SONG_HISTORY_LIMIT + 1 {
             insert_song_history(
                 &mut conn,
                 busy_guild,
-                &history_entry(&format!("busy{i}"), 2),
+                &[history_entry(&format!("busy{i}"), 2)],
             )
             .unwrap();
         }
@@ -576,7 +697,7 @@ mod tests {
         let mut conn = setup_db();
         let guild_id = GuildId::new(111222333);
 
-        insert_song_history(&mut conn, guild_id, &history_entry("kept", 1)).unwrap();
+        insert_song_history(&mut conn, guild_id, &[history_entry("kept", 1)]).unwrap();
         create_song_history_table(&conn).expect("Second creation should succeed");
 
         assert_eq!(select_song_history(&conn, guild_id).unwrap().len(), 1);
