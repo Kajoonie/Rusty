@@ -154,10 +154,10 @@ async fn main() -> Result<(), Error> {
     {
         check_ytdlp();
 
-        use commands::music::{autoplay::*, play::*, remove::remove};
+        use commands::music::{autoplay::*, history::history, play::*, remove::remove};
 
         // Add music commands
-        commands.extend(vec![autoplay(), play(), remove()]);
+        commands.extend(vec![autoplay(), history(), play(), remove()]);
     }
 
     // Conditionally add the 'tts' commands if the 'tts' feature is enabled.

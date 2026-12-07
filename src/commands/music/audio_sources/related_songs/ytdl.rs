@@ -123,6 +123,7 @@ impl RelatedSongsFetcher for YtDlpFetcher {
                     duration,
                     thumbnail,
                     requested_by: Some("Autoplay".into()),
+                    requested_by_id: None,
                 });
 
                 // Stop after collecting 5 related songs.
