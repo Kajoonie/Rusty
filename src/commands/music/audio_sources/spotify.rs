@@ -16,7 +16,7 @@ use tracing::info;
 use crate::HTTP_CLIENT;
 use crate::commands::music::utils::music_manager::MusicError;
 
-use super::{AudioApi, TrackMetadata};
+use super::{AudioApi, Requester, TrackMetadata};
 
 /// Result type specific to Spotify API operations.
 pub type SpotifyResult<T> = Result<T, MusicError>;
@@ -471,7 +471,7 @@ impl AudioApi for SpotifyApi {
     async fn get_metadata(
         &self,
         url: &str,
-        requestor_name: String,
+        requester: &Requester,
     ) -> Result<Vec<TrackMetadata>, MusicError> {
         info!("Creating audio source from Spotify URL: {}", url);
 
@@ -480,7 +480,7 @@ impl AudioApi for SpotifyApi {
             // Fetch single track data.
             let track = SpotifyApi::get_track(&track_id).await?;
             // Attempt to convert Spotify track data to unified TrackMetadata.
-            match TrackMetadata::try_from(track) {
+            match TrackMetadata::from_spotify(track, requester) {
                 Ok(metadata) => return Ok(vec![metadata]),
                 Err(e) => return Err(e),
             }
@@ -498,9 +498,7 @@ impl AudioApi for SpotifyApi {
             // Convert each Spotify track in the playlist to TrackMetadata.
             let metadata = tracks
                 .into_iter()
-                .map(|track| {
-                    TrackMetadata::from_spotify(track, requestor_name.clone()).unwrap_or_default()
-                })
+                .map(|track| TrackMetadata::from_spotify(track, requester).unwrap_or_default())
                 .collect();
 
             return Ok(metadata);
@@ -518,9 +516,7 @@ impl AudioApi for SpotifyApi {
             // Convert each Spotify track in the album to TrackMetadata.
             let metadata = tracks
                 .into_iter()
-                .map(|track| {
-                    TrackMetadata::from_spotify(track, requestor_name.clone()).unwrap_or_default()
-                })
+                .map(|track| TrackMetadata::from_spotify(track, requester).unwrap_or_default())
                 .collect();
 
             return Ok(metadata);

@@ -143,6 +143,7 @@ impl<S: SerpApiSearcher + Send + Sync> RelatedSongsFetcher for SerpApiFetcher<S>
                         duration,
                         thumbnail,
                         requested_by: Some("Autoplay".into()),
+                        requested_by_id: None,
                     });
 
                     // Stop after finding 5 related videos.
@@ -193,6 +194,7 @@ mod tests {
             duration: duration_secs.map(Duration::from_secs),
             thumbnail: thumbnail.map(String::from),
             requested_by: Some("Autoplay".into()),
+            requested_by_id: None,
         }
     }
 

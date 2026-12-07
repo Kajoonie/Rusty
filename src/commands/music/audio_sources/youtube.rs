@@ -20,7 +20,7 @@ use std::process::Command;
 use std::sync::LazyLock;
 use url::Url;
 
-use super::{AudioApi, AudioSourceResult, TrackMetadata};
+use super::{AudioApi, AudioSourceResult, Requester, TrackMetadata};
 
 /// Regex to match and capture YouTube video URLs (various formats).
 static YOUTUBE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
@@ -48,7 +48,7 @@ impl AudioApi for YoutubeApi {
     async fn get_metadata(
         &self,
         url: &str,
-        requestor_name: String,
+        requester: &Requester,
     ) -> Result<Vec<TrackMetadata>, MusicError> {
         info!("Creating YouTube audio source for URL: {}", url);
 
@@ -66,7 +66,7 @@ impl AudioApi for YoutubeApi {
             })?;
 
         // Convert the yt-dlp output (JSON) into TrackMetadata.
-        let metadata = TrackMetadata::from_youtube(metadata_output, requestor_name)?;
+        let metadata = TrackMetadata::from_youtube(metadata_output, requester)?;
 
         // Return the metadata wrapped in a Vec (as required by the trait).
         Ok(vec![metadata])

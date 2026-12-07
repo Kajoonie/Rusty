@@ -3,6 +3,8 @@
 
 /// Submodule defining the `/autoplay` command.
 pub(crate) mod autoplay;
+/// Submodule defining the `/history` command.
+pub(crate) mod history;
 /// Submodule defining the `/play` command.
 pub(crate) mod play;
 /// Submodule defining the `/remove` command.

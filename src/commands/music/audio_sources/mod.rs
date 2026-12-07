@@ -15,7 +15,7 @@ use crate::commands::music::utils::music_manager::MusicError;
 use serenity::async_trait;
 use spotify::SpotifyApi;
 use std::sync::LazyLock;
-use track_metadata::TrackMetadata;
+use track_metadata::{Requester, TrackMetadata};
 use url::Url;
 use youtube::YoutubeApi;
 
@@ -39,7 +39,7 @@ pub trait AudioApi: Send + Sync {
     /// # Arguments
     ///
     /// * `url` - The URL to fetch metadata from (e.g., YouTube video/playlist, Spotify track/album/playlist).
-    /// * `requestor_name` - The name of the user who requested the track(s).
+    /// * `requester` - The user who requested the track(s).
     ///
     /// # Returns
     ///
@@ -47,7 +47,7 @@ pub trait AudioApi: Send + Sync {
     async fn get_metadata(
         &self,
         url: &str,
-        requestor_name: String,
+        requester: &Requester,
     ) -> Result<Vec<TrackMetadata>, MusicError>;
 }
 

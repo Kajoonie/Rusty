@@ -31,6 +31,7 @@ Rusty offers a range of functionalities powered by different command modules:
 - **Music Playback (`music` module):**
     - Play audio from YouTube and Spotify (tracks, playlists, albums) (`/play`).
     - Manage the playback queue (`/remove`).
+    - See which songs played recently and who requested them (`/history`). The last 100 songs per server are kept across restarts.
     - Toggle autoplay for related songs based on YouTube recommendations (`/autoplay`).
     - Control playback with embedded button controls for easier management.
 - **Text-to-Speech (`tts` module):**
@@ -262,6 +263,7 @@ Here are the primary commands available, grouped by module:
 -   `/play <url_or_search_query>`: Play audio from YouTube/Spotify URL or search term. Queues playlists/albums.
 -   `/autoplay [true/false]`: Enable or disable automatic playback of related songs when the queue is empty.
 -   `/remove <position>`: Remove a song from the queue by its position number.
+-   `/history [page]`: Show the songs that have played in this server, newest first, with who requested each one and when. Ten songs per page, with buttons to move between pages; `page` opens a given page directly. The last 100 songs per server are kept, including across restarts. A song is added when it starts playing, so songs that were queued but removed or never reached are not listed, and text-to-speech clips are never listed. The reply is visible only to you.
 
 **Text-to-Speech:**
 -   `/say <text>`: Speak text in your voice channel with DECtalk. Up to 4,000 characters and 3 minutes of audio per message. The bot joins your channel if it is not in one; if it is in another channel it stays there and tells you. Messages are spoken one after another. Everyone in the voice channel hears the text; the reply that shows it is visible only to you.

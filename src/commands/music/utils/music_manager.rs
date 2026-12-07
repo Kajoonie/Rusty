@@ -19,12 +19,13 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::Error;
-use crate::commands::music::audio_sources::track_metadata::TrackMetadata;
+use crate::commands::music::audio_sources::track_metadata::{Requester, TrackMetadata};
 use crate::commands::music::audio_sources::youtube::YoutubeApi;
 use crate::commands::music::audio_sources::{AUDIO_APIS, AudioSource};
 
 use super::button_controls::RepeatState;
 use super::embedded_messages::{self, PlayerMessageData};
+use super::event_handlers::HistoryRecorder;
 
 use crate::HTTP_CLIENT;
 use tracing::{debug, error, info, warn};
@@ -504,7 +505,7 @@ impl MusicManager {
 
         Self::try_join_voice(ctx, &manager, guild_id, user.id).await?;
 
-        let inputs = Self::query_to_youtube_inputs(&input, user.name.clone()).await?;
+        let inputs = Self::query_to_youtube_inputs(&input, &Requester::from(user)).await?;
         let number_of_tracks = inputs.len();
         let first_track = inputs[0].clone();
 
@@ -512,7 +513,7 @@ impl MusicManager {
             let queue = {
                 let mut handler = handler_lock.lock().await;
                 for metadata in inputs.into_iter() {
-                    Self::add_to_queue(&mut handler, metadata).await;
+                    Self::add_to_queue(&mut handler, guild_id, metadata).await;
                 }
                 handler.queue().clone()
             };
@@ -534,14 +535,22 @@ impl MusicManager {
         embedded_messages::generic_success("Music", &reply_content)
     }
 
-    pub async fn add_to_queue(call: &mut Call, metadata: TrackMetadata) {
+    /// Adds a track to the end of the guild's music queue.
+    ///
+    /// The metadata is attached to the track as its `user_data`, and the track is set up
+    /// to be written to the guild's song history once it starts playing. Everything
+    /// that goes into the music queue (`/play`, the search button, autoplay) comes
+    /// through here; text-to-speech clips do not, so they never reach the history.
+    pub async fn add_to_queue(call: &mut Call, guild_id: GuildId, metadata: TrackMetadata) {
         let Some(url) = metadata.url.clone() else {
             warn!("Track metadata is missing a URL: {}", metadata.title);
             return;
         };
         let input = YoutubeDl::new(HTTP_CLIENT.clone(), url);
         let mut track = Track::from(input);
-        track.user_data = Arc::new(metadata);
+        let metadata = Arc::new(metadata);
+        HistoryRecorder::attach(&mut track, guild_id, metadata.clone());
+        track.user_data = metadata;
         call.enqueue(track).await;
     }
 
@@ -549,13 +558,13 @@ impl MusicManager {
     /// If it's not a URL, it performs a YouTube search.
     async fn query_to_youtube_inputs(
         input: &String,
-        requestor_name: String,
+        requester: &Requester,
     ) -> Result<Vec<TrackMetadata>, MusicError> {
         match input {
             url if AudioSource::is_url(url) => {
                 for api_handler in AUDIO_APIS.iter() {
                     if api_handler.is_valid_url(url) {
-                        return api_handler.get_metadata(url, requestor_name).await;
+                        return api_handler.get_metadata(url, requester).await;
                     }
                 }
                 Err(MusicError::AudioSourceError(format!(
@@ -564,7 +573,8 @@ impl MusicManager {
                 )))
             }
             query => {
-                let metadata = YoutubeApi::from_search(query)?;
+                let mut metadata = YoutubeApi::from_search(query)?;
+                metadata.set_requester(requester);
                 Ok(vec![metadata])
             }
         }
