@@ -22,10 +22,10 @@ use crate::Error;
 use crate::commands::music::audio_sources::track_metadata::{Requester, TrackMetadata};
 use crate::commands::music::audio_sources::youtube::YoutubeApi;
 use crate::commands::music::audio_sources::{AUDIO_APIS, AudioSource};
+use crate::utils::database::{self, SongHistoryEntry};
 
 use super::button_controls::RepeatState;
 use super::embedded_messages::{self, PlayerMessageData};
-use super::event_handlers::HistoryRecorder;
 
 use crate::HTTP_CLIENT;
 use tracing::{debug, error, info, warn};
@@ -487,7 +487,7 @@ impl MusicManager {
     ///
     /// 1. Ensures the bot is joined to the user's voice channel.
     /// 2. Converts the user's input (URL or search query) into `TrackMetadata`.
-    /// 3. Adds the fetched track(s) to the guild's queue.
+    /// 3. Adds the fetched track(s) to the guild's queue and to its song history.
     /// 4. Starts the player message update task.
     /// 5. Returns metadata of the first added track and the total number added.
     pub async fn process_play_request(
@@ -512,9 +512,7 @@ impl MusicManager {
         if let Some(handler_lock) = manager.get(guild_id) {
             let queue = {
                 let mut handler = handler_lock.lock().await;
-                for metadata in inputs.into_iter() {
-                    Self::add_to_queue(&mut handler, guild_id, metadata).await;
-                }
+                Self::add_to_queue(&mut handler, guild_id, inputs).await;
                 handler.queue().clone()
             };
             Self::store_queue(guild_id, queue).await;
@@ -535,23 +533,93 @@ impl MusicManager {
         embedded_messages::generic_success("Music", &reply_content)
     }
 
-    /// Adds a track to the end of the guild's music queue.
+    /// Adds the tracks of one request to the end of the guild's music queue, in order,
+    /// and records them in the guild's song history.
     ///
-    /// The metadata is attached to the track as its `user_data`, and the track is set up
-    /// to be written to the guild's song history once it starts playing. Everything
-    /// that goes into the music queue (`/play`, the search button, autoplay) comes
-    /// through here; text-to-speech clips do not, so they never reach the history.
-    pub async fn add_to_queue(call: &mut Call, guild_id: GuildId, metadata: TrackMetadata) {
-        let Some(url) = metadata.url.clone() else {
-            warn!("Track metadata is missing a URL: {}", metadata.title);
+    /// Each track's metadata is attached to it as its `user_data`. A track is recorded
+    /// once it is in the queue, whether or not it is ever played; a track that cannot be
+    /// queued (its metadata has no URL) is skipped and not recorded. The request's
+    /// tracks are recorded together, so a playlist appears in the history in queue order.
+    ///
+    /// Everything that goes into the music queue (`/play`, the search button, autoplay)
+    /// comes through here, and nothing else writes to the history, so a track is recorded
+    /// exactly once. Text-to-speech clips are played outside the queue and never get here.
+    pub async fn add_to_queue(call: &mut Call, guild_id: GuildId, tracks: Vec<TrackMetadata>) {
+        // One request, one time: taken before the tracks are handed to Songbird, which
+        // can take a while for a long playlist.
+        let requested_at = chrono::Utc::now().timestamp();
+        let mut queued = Vec::with_capacity(tracks.len());
+
+        for (metadata, track) in Self::queue_tracks(tracks) {
+            call.enqueue(track).await;
+            // In the queue now, so it belongs in the history.
+            queued.push(metadata);
+        }
+
+        Self::record_requested(guild_id, Self::history_entries(&queued, requested_at));
+    }
+
+    /// Builds the Songbird tracks for a request, in order, each carrying its metadata as
+    /// `user_data`. Metadata without a URL has nothing to play from: it is left out
+    /// (with a warning), so it reaches neither the queue nor the history.
+    fn queue_tracks(tracks: Vec<TrackMetadata>) -> Vec<(Arc<TrackMetadata>, Track)> {
+        tracks
+            .into_iter()
+            .filter_map(|metadata| {
+                let Some(url) = metadata.url.clone() else {
+                    warn!("Track metadata is missing a URL: {}", metadata.title);
+                    return None;
+                };
+                let metadata = Arc::new(metadata);
+                let mut track = Track::from(YoutubeDl::new(HTTP_CLIENT.clone(), url));
+                track.user_data = metadata.clone();
+                Some((metadata, track))
+            })
+            .collect()
+    }
+
+    /// Builds the history entries for tracks that were just added to the queue: one per
+    /// track, in the order given, all with the same request time.
+    fn history_entries(queued: &[Arc<TrackMetadata>], requested_at: i64) -> Vec<SongHistoryEntry> {
+        queued
+            .iter()
+            .map(|metadata| SongHistoryEntry {
+                title: metadata.title.clone(),
+                url: metadata.url.clone(),
+                duration_secs: metadata.duration.map(|duration| duration.as_secs()),
+                requester_id: metadata.requested_by_id.map(|id| id.get()),
+                requester_name: metadata.requested_by.clone(),
+                requested_at,
+            })
+            .collect()
+    }
+
+    /// Writes the entries of one request to the guild's song history in the background.
+    ///
+    /// rusqlite is synchronous, so the write runs on Tokio's blocking pool and is not
+    /// waited for: the request carries on at once. All entries go in one write, so they
+    /// keep their order. A failure is logged and otherwise ignored, so the history can
+    /// never get in the way of queueing or playback.
+    fn record_requested(guild_id: GuildId, entries: Vec<SongHistoryEntry>) {
+        if entries.is_empty() {
             return;
-        };
-        let input = YoutubeDl::new(HTTP_CLIENT.clone(), url);
-        let mut track = Track::from(input);
-        let metadata = Arc::new(metadata);
-        HistoryRecorder::attach(&mut track, guild_id, metadata.clone());
-        track.user_data = metadata;
-        call.enqueue(track).await;
+        }
+
+        tokio::task::spawn_blocking(move || {
+            match database::record_songs_requested(guild_id, &entries) {
+                Ok(()) => debug!(
+                    "Recorded {} requested song(s) in the song history of guild {}",
+                    entries.len(),
+                    guild_id
+                ),
+                Err(e) => warn!(
+                    "Failed to record {} requested song(s) in the song history of guild {}: {}",
+                    entries.len(),
+                    guild_id,
+                    e
+                ),
+            }
+        });
     }
 
     /// If it's a URL, it iterates through `AUDIO_APIS` to find a handler.
@@ -670,5 +738,118 @@ mod tests {
 
         // Clean up
         with_manager_mut(|m| m.repeat_state.remove(&guild_id)).await;
+    }
+
+    /// Test helper: a track requested by a user.
+    fn requested_track(title: &str) -> TrackMetadata {
+        TrackMetadata {
+            title: title.to_string(),
+            url: Some(format!("https://www.youtube.com/watch?v={title}")),
+            duration: Some(std::time::Duration::from_millis(215_900)),
+            thumbnail: None,
+            requested_by: Some("alice".to_string()),
+            requested_by_id: Some(UserId::new(42)),
+        }
+    }
+
+    /// Test helper: the title of the metadata a Songbird track carries.
+    fn attached_title(track: &Track) -> String {
+        track
+            .user_data
+            .clone()
+            .downcast::<TrackMetadata>()
+            .expect("the metadata is attached as user data")
+            .title
+            .clone()
+    }
+
+    #[test]
+    fn test_queue_tracks_keeps_order_and_attaches_metadata() {
+        let playlist = vec![
+            requested_track("first"),
+            requested_track("second"),
+            requested_track("third"),
+        ];
+
+        let queued = MusicManager::queue_tracks(playlist.clone());
+
+        assert_eq!(queued.len(), 3);
+        for ((metadata, track), expected) in queued.iter().zip(&playlist) {
+            assert_eq!(metadata.as_ref(), expected);
+            assert_eq!(attached_title(track), expected.title);
+        }
+    }
+
+    /// A track that cannot be queued (e.g. a playlist entry that was not found) produces
+    /// no Songbird track and no history entry; the rest of the request is unaffected.
+    #[test]
+    fn test_unqueueable_track_is_neither_queued_nor_recorded() {
+        let playlist = vec![
+            requested_track("first"),
+            TrackMetadata::default(),
+            requested_track("third"),
+        ];
+
+        let (queued, tracks): (Vec<_>, Vec<_>) =
+            MusicManager::queue_tracks(playlist).into_iter().unzip();
+
+        let queued_titles: Vec<String> = tracks.iter().map(attached_title).collect();
+        assert_eq!(queued_titles, ["first", "third"]);
+
+        // The history gets exactly the tracks that were queued: one entry each, same order.
+        let entries = MusicManager::history_entries(&queued, 1_700_000_000);
+        let recorded_titles: Vec<&str> = entries.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(recorded_titles, queued_titles);
+    }
+
+    #[test]
+    fn test_history_entry_from_requested_track() {
+        let queued = [Arc::new(requested_track("abc"))];
+
+        assert_eq!(
+            MusicManager::history_entries(&queued, 1_700_000_000),
+            vec![SongHistoryEntry {
+                title: "abc".to_string(),
+                url: Some("https://www.youtube.com/watch?v=abc".to_string()),
+                duration_secs: Some(215),
+                requester_id: Some(42),
+                requester_name: Some("alice".to_string()),
+                requested_at: 1_700_000_000,
+            }]
+        );
+    }
+
+    #[test]
+    fn test_history_entry_for_autoplay_has_a_name_but_no_user() {
+        let queued = [Arc::new(TrackMetadata {
+            requested_by: Some("Autoplay".to_string()),
+            requested_by_id: None,
+            ..requested_track("related")
+        })];
+
+        let entries = MusicManager::history_entries(&queued, 0);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].requester_id, None);
+        assert_eq!(entries[0].requester_name.as_deref(), Some("Autoplay"));
+    }
+
+    /// A playlist gives one entry per queued track, in queue order, with one request time.
+    #[test]
+    fn test_history_entries_follow_queue_order_once_each() {
+        let queued: Vec<Arc<TrackMetadata>> = ["first", "second", "third"]
+            .into_iter()
+            .map(|title| Arc::new(requested_track(title)))
+            .collect();
+
+        let entries = MusicManager::history_entries(&queued, 1_700_000_000);
+
+        let titles: Vec<&str> = entries.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(titles, ["first", "second", "third"]);
+        assert!(entries.iter().all(|e| e.requested_at == 1_700_000_000));
+    }
+
+    #[test]
+    fn test_history_entries_for_nothing_queued() {
+        assert!(MusicManager::history_entries(&[], 1_700_000_000).is_empty());
     }
 }
