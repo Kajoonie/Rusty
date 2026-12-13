@@ -9,13 +9,23 @@ use std::{sync::Arc, time::Duration};
 
 use crate::commands::music::{
     audio_sources::track_metadata::TrackMetadata,
-    utils::{button_controls, format_duration, music_manager::MusicError},
+    utils::{button_controls, format_duration, format_requester, music_manager::MusicError},
 };
 
 use super::{
     button_controls::{ButtonData, RepeatState},
     music_manager::MusicManager,
 };
+
+/// The most characters Discord accepts in an embed description.
+const EMBED_DESCRIPTION_MAX_CHARS: usize = 4096;
+/// How many upcoming tracks the player message lists at most.
+const UPCOMING_TRACKS_SHOWN: usize = 10;
+/// Titles longer than this many characters are shortened in the player message, so that
+/// the now-playing line and a full list of upcoming tracks fit in one embed description.
+const PLAYER_TITLE_MAX_CHARS: usize = 100;
+/// Room kept free for the "... and N more" line under the upcoming tracks.
+const MORE_TRACKS_LINE_MAX_CHARS: usize = 40;
 
 /// Data required to construct the main music player message.
 pub struct PlayerMessageData {
@@ -63,6 +73,97 @@ fn parse_metadata(metadata: &TrackMetadata) -> (String, String, String) {
     (title, url, duration_str)
 }
 
+/// Formats a track as a link for the player message: `[Title](url)`, with long titles
+/// shortened and `#` as the target when the URL is unknown.
+fn format_track_link(metadata: &TrackMetadata) -> String {
+    let mut title: String = metadata
+        .title
+        .chars()
+        .take(PLAYER_TITLE_MAX_CHARS)
+        .collect();
+    if metadata.title.chars().count() > PLAYER_TITLE_MAX_CHARS {
+        title.push('…');
+    }
+
+    format!("[{}]({})", title, metadata.url.as_deref().unwrap_or("#"))
+}
+
+/// Formats who requested a track as the end of a player message line: ` · <@id>` when
+/// the user is known (shown by Discord as the member's name, without notifying them),
+/// ` · Name` when only a name is (for example "Autoplay"), and nothing when neither is.
+fn format_requester_suffix(metadata: &TrackMetadata) -> String {
+    format_requester(
+        metadata.requested_by_id.map(|id| id.get()),
+        metadata.requested_by.as_deref(),
+    )
+    .map(|requester| format!(" · {requester}"))
+    .unwrap_or_default()
+}
+
+/// Formats the first line of the player message: the current track and its requester,
+/// e.g. `**Now Playing:** [Title](https://...) · <@123>`.
+fn format_now_playing_line(metadata: &TrackMetadata) -> String {
+    format!(
+        "**Now Playing:** {}{}\n",
+        format_track_link(metadata),
+        format_requester_suffix(metadata)
+    )
+}
+
+/// Formats one line of the upcoming tracks: position, linked title, duration when known
+/// and requester, e.g. ``2. [Title](https://...) `3:45` · <@123>``.
+fn format_queue_line(position: usize, metadata: &TrackMetadata) -> String {
+    let duration = metadata
+        .duration
+        .map(|duration| format!(" `{}`", format_duration(duration)))
+        .unwrap_or_default();
+
+    format!(
+        "{}. {}{}{}\n",
+        position,
+        format_track_link(metadata),
+        duration,
+        format_requester_suffix(metadata)
+    )
+}
+
+/// Formats the "Upcoming Tracks" section of the player message.
+///
+/// * `upcoming` - every track waiting in the queue (not the one playing), in order.
+/// * `max_chars` - how much room is left in the embed description.
+///
+/// At most [`UPCOMING_TRACKS_SHOWN`] tracks are listed, and fewer if the next line would
+/// not fit in `max_chars`; the tracks left out are counted in a closing "... and N more"
+/// line. Returns an empty string when there is nothing to list or no room for a list.
+fn format_upcoming_tracks(upcoming: &[Arc<TrackMetadata>], max_chars: usize) -> String {
+    let mut section = String::from("\n**Upcoming Tracks:**\n");
+    let mut used = section.chars().count();
+
+    if upcoming.is_empty() || used + MORE_TRACKS_LINE_MAX_CHARS > max_chars {
+        return String::new();
+    }
+
+    let mut shown = 0;
+    for (index, metadata) in upcoming.iter().take(UPCOMING_TRACKS_SHOWN).enumerate() {
+        let line = format_queue_line(index + 1, metadata);
+        let line_chars = line.chars().count();
+        if used + line_chars + MORE_TRACKS_LINE_MAX_CHARS > max_chars {
+            break;
+        }
+
+        section.push_str(&line);
+        used += line_chars;
+        shown += 1;
+    }
+
+    // Indicate if there are more tracks beyond the ones listed.
+    if upcoming.len() > shown {
+        section.push_str(&format!("... and {} more\n", upcoming.len() - shown));
+    }
+
+    section
+}
+
 /// Asynchronously generates the main music player `CreateReply` (embed + components).
 /// Fetches current state (queue, track info, repeat state, etc.) from `MusicManager`
 /// and constructs the appropriate embed and buttons.
@@ -106,10 +207,8 @@ pub async fn music_player_message(guild_id: GuildId) -> Result<CreateReply, Musi
                     embed = embed.thumbnail(thumbnail);
                 }
 
-                // Extract common metadata.
-                let (title, url, _) = parse_metadata(&metadata);
-                // Start description with 'Now Playing'.
-                let mut description = format!("**Now Playing:** [{}]({})\n", title, url);
+                // Start description with 'Now Playing' and who requested the track.
+                let mut description = format_now_playing_line(&metadata);
 
                 // Calculate and format progress bar and time.
                 let duration = metadata.duration.unwrap_or(Duration::from_secs(0));
@@ -156,34 +255,17 @@ pub async fn music_player_message(guild_id: GuildId) -> Result<CreateReply, Musi
                 // Add detailed upcoming tracks if toggled and queue has items.
                 if show_queue && queue.len() > 1 {
                     // Again, > 1 rather than !is_empty() to ignore head of queue
-                    description.push_str("\n**Upcoming Tracks:**\n");
-                    // Iterate through the next 10 tracks in the queue.
-                    for (index, track) in queue
+                    let upcoming: Vec<Arc<TrackMetadata>> = queue
                         .current_queue()
                         .iter()
                         .skip(1) // Ignore head of queue
-                        .take(10) // Display only the first 10 tracks
-                        .enumerate()
-                    {
-                        // Get metadata for the queued track.
-                        let metadata: Arc<TrackMetadata> = track.data();
-                        // Format the queue entry line.
-                        description.push_str(&format!(
-                            "{}. [{}]({})",
-                            index + 1,
-                            metadata.title,
-                            metadata.url.as_deref().unwrap_or("#")
-                        ));
-                            // Add duration if available.
-                        if let Some(dur) = metadata.duration {
-                            description.push_str(&format!(" `{}`", format_duration(dur)));
-                        }
-                        description.push('\n');
-                    }
-                    // Indicate if there are more tracks beyond the displayed 10.
-                    if queue.len() > 11 {
-                        description.push_str(&format!("... and {} more\n", queue.len() - 11));
-                    }
+                        .map(|track| track.data())
+                        .collect();
+                    // List the next tracks with their requesters, within what is left
+                    // of the description.
+                    let room =
+                        EMBED_DESCRIPTION_MAX_CHARS.saturating_sub(description.chars().count());
+                    description.push_str(&format_upcoming_tracks(&upcoming, room));
                 }
 
                 // Set the constructed description on the embed.
@@ -311,4 +393,182 @@ pub fn track_removed(metadata: &TrackMetadata, position: usize) -> CreateReply {
             ))
             .color(0x00ff00),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use poise::serenity_prelude::UserId;
+
+    /// Test helper: a track requested by a known user.
+    fn track(title: &str) -> TrackMetadata {
+        TrackMetadata {
+            title: title.to_string(),
+            url: Some(format!("https://youtu.be/{title}")),
+            duration: Some(Duration::from_secs(225)),
+            thumbnail: None,
+            requested_by: Some("alice".to_string()),
+            requested_by_id: Some(UserId::new(42)),
+        }
+    }
+
+    /// Test helper: the same track as queued by autoplay, which has a name but no user.
+    fn autoplay_track(title: &str) -> TrackMetadata {
+        TrackMetadata {
+            requested_by: Some("Autoplay".to_string()),
+            requested_by_id: None,
+            ..track(title)
+        }
+    }
+
+    /// Test helper: `count` queued tracks titled `song1` to `song<count>`.
+    fn upcoming(count: usize) -> Vec<Arc<TrackMetadata>> {
+        (1..=count)
+            .map(|i| Arc::new(track(&format!("song{i}"))))
+            .collect()
+    }
+
+    /// Test helper: the longest line a queued YouTube track can realistically produce.
+    fn worst_case_track() -> TrackMetadata {
+        TrackMetadata {
+            title: "w".repeat(500),
+            url: Some(format!(
+                "https://www.youtube.com/watch?v={}",
+                "x".repeat(11)
+            )),
+            duration: Some(Duration::from_secs(359_999)),
+            thumbnail: None,
+            requested_by: Some("n".repeat(32)),
+            requested_by_id: Some(UserId::new(u64::MAX)),
+        }
+    }
+
+    #[test]
+    fn test_format_queue_line_mentions_the_requester() {
+        assert_eq!(
+            format_queue_line(3, &track("abc")),
+            "3. [abc](https://youtu.be/abc) `3:45` · <@42>\n"
+        );
+    }
+
+    #[test]
+    fn test_format_queue_line_without_requester_id_shows_the_name() {
+        assert_eq!(
+            format_queue_line(1, &autoplay_track("abc")),
+            "1. [abc](https://youtu.be/abc) `3:45` · Autoplay\n"
+        );
+    }
+
+    #[test]
+    fn test_format_queue_line_without_requester_duration_or_url() {
+        let bare = TrackMetadata {
+            title: "abc".to_string(),
+            ..Default::default()
+        };
+
+        assert_eq!(format_queue_line(1, &bare), "1. [abc](#)\n");
+    }
+
+    #[test]
+    fn test_format_queue_line_shortens_long_titles() {
+        let long = track(&"é".repeat(PLAYER_TITLE_MAX_CHARS + 1));
+        let expected_title = format!("[{}…](", "é".repeat(PLAYER_TITLE_MAX_CHARS));
+        assert!(format_queue_line(1, &long).contains(&expected_title));
+
+        let exact = track(&"é".repeat(PLAYER_TITLE_MAX_CHARS));
+        assert!(!format_queue_line(1, &exact).contains('…'));
+    }
+
+    #[test]
+    fn test_format_now_playing_line_with_and_without_requester_id() {
+        assert_eq!(
+            format_now_playing_line(&track("abc")),
+            "**Now Playing:** [abc](https://youtu.be/abc) · <@42>\n"
+        );
+        assert_eq!(
+            format_now_playing_line(&autoplay_track("abc")),
+            "**Now Playing:** [abc](https://youtu.be/abc) · Autoplay\n"
+        );
+
+        let nobody = TrackMetadata {
+            requested_by: None,
+            requested_by_id: None,
+            ..track("abc")
+        };
+        assert_eq!(
+            format_now_playing_line(&nobody),
+            "**Now Playing:** [abc](https://youtu.be/abc)\n"
+        );
+    }
+
+    #[test]
+    fn test_format_upcoming_tracks_lists_every_track_of_a_short_queue() {
+        let queue = vec![Arc::new(track("one")), Arc::new(autoplay_track("two"))];
+
+        assert_eq!(
+            format_upcoming_tracks(&queue, EMBED_DESCRIPTION_MAX_CHARS),
+            "\n**Upcoming Tracks:**\n\
+             1. [one](https://youtu.be/one) `3:45` · <@42>\n\
+             2. [two](https://youtu.be/two) `3:45` · Autoplay\n"
+        );
+    }
+
+    #[test]
+    fn test_format_upcoming_tracks_counts_tracks_beyond_the_first_ten() {
+        let exactly_ten = format_upcoming_tracks(&upcoming(10), EMBED_DESCRIPTION_MAX_CHARS);
+        assert!(exactly_ten.contains("10. [song10]"));
+        assert!(!exactly_ten.contains("more"));
+
+        let section = format_upcoming_tracks(&upcoming(25), EMBED_DESCRIPTION_MAX_CHARS);
+        assert!(section.contains("10. [song10]"));
+        assert!(!section.contains("song11"));
+        assert!(section.ends_with("... and 15 more\n"));
+    }
+
+    #[test]
+    fn test_format_upcoming_tracks_for_an_empty_queue() {
+        assert_eq!(format_upcoming_tracks(&[], EMBED_DESCRIPTION_MAX_CHARS), "");
+    }
+
+    /// With the requester on every line, the now-playing line and ten of the longest
+    /// lines a track can produce still fit in one embed description with room to spare.
+    #[test]
+    fn test_full_upcoming_list_fits_in_an_embed_description() {
+        let now_playing = format_now_playing_line(&worst_case_track());
+        // The progress bar and queue summary lines between the two are short; allow 200.
+        let room = EMBED_DESCRIPTION_MAX_CHARS - now_playing.chars().count() - 200;
+
+        let worst_case: Vec<Arc<TrackMetadata>> =
+            (0..50).map(|_| Arc::new(worst_case_track())).collect();
+        let section = format_upcoming_tracks(&worst_case, room);
+
+        assert!(section.chars().count() <= room);
+        // Nothing had to be dropped to make it fit.
+        assert!(section.contains("\n10. ["));
+        assert!(section.ends_with("... and 40 more\n"));
+    }
+
+    /// If the lines were ever longer than expected, the list is cut short rather than
+    /// sent to Discord over the limit.
+    #[test]
+    fn test_format_upcoming_tracks_never_exceeds_the_room_given() {
+        let queue = upcoming(25);
+        let full = format_upcoming_tracks(&queue, EMBED_DESCRIPTION_MAX_CHARS);
+
+        for room in 0..=full.chars().count() + MORE_TRACKS_LINE_MAX_CHARS {
+            let section = format_upcoming_tracks(&queue, room);
+            assert!(section.chars().count() <= room, "over the limit at {room}");
+        }
+
+        // Room for the heading and three lines only: the other 22 tracks are counted.
+        let three_lines: usize = (1..=3)
+            .map(|i| format_queue_line(i, &queue[i - 1]).chars().count())
+            .sum();
+        let room =
+            "\n**Upcoming Tracks:**\n".chars().count() + three_lines + MORE_TRACKS_LINE_MAX_CHARS;
+        let section = format_upcoming_tracks(&queue, room);
+        assert!(section.contains("3. [song3]"));
+        assert!(!section.contains("song4"));
+        assert!(section.ends_with("... and 22 more\n"));
+    }
 }

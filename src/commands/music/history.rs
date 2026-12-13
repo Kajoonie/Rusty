@@ -1,4 +1,4 @@
-//! Defines the `/history` command for viewing the songs that have played in a guild.
+//! Defines the `/history` command for viewing the songs that were requested in a guild.
 
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,7 @@ use serenity::{
 use tracing::{debug, error, warn};
 
 use super::*;
-use crate::commands::music::utils::{embedded_messages, music_manager::MusicError};
+use crate::commands::music::utils::{self, embedded_messages, music_manager::MusicError};
 use crate::utils::database::{self, SongHistoryEntry};
 
 /// Whether the history is shown only to the user who asked for it.
@@ -26,12 +26,12 @@ const HISTORY_BUTTON_LIFETIME: Duration = Duration::from_secs(10 * 60);
 /// Titles longer than this many characters are shortened, so a page always fits in one embed.
 const HISTORY_TITLE_MAX_CHARS: usize = 100;
 
-/// Shows the songs that have played in this server, newest first.
+/// Shows the songs requested in this server, newest first.
 ///
-/// Songs are recorded when they start playing and the newest
-/// [`database::SONG_HISTORY_LIMIT`] are kept per guild, across restarts. Ten songs are
-/// shown per page; the buttons under the reply move between pages, and `page` picks the
-/// page to open.
+/// Songs are recorded when they are added to the queue, whether or not they end up
+/// being played, and the newest [`database::SONG_HISTORY_LIMIT`] are kept per guild,
+/// across restarts. Ten songs are shown per page; the buttons under the reply move
+/// between pages, and `page` picks the page to open.
 #[poise::command(slash_command, guild_only, category = "Music")]
 pub async fn history(
     ctx: Context<'_>,
@@ -63,7 +63,7 @@ pub async fn history(
     if entries.is_empty() {
         ctx.send(
             CreateReply::default()
-                .content("No songs have been played here yet. Start one with `/play`.")
+                .content("No songs have been requested here yet. Request one with `/play`.")
                 .ephemeral(HISTORY_REPLY_EPHEMERAL),
         )
         .await?;
@@ -94,7 +94,7 @@ pub async fn history(
     }
 
     // Handle presses of the page buttons until they expire. The pages are built from the
-    // entries read above, so positions do not shift if another song starts meanwhile.
+    // entries read above, so positions do not shift if another song is requested meanwhile.
     let expires_at = Instant::now() + HISTORY_BUTTON_LIFETIME;
     while let Some(remaining) = expires_at.checked_duration_since(Instant::now()) {
         let Some(press) = ComponentInteractionCollector::new(ctx)
@@ -156,15 +156,13 @@ fn page_count(total: usize) -> usize {
 /// Formats who requested a song: a mention when the user's ID is known, otherwise the
 /// name that was stored (for example "Autoplay").
 fn format_requester(entry: &SongHistoryEntry) -> String {
-    match (entry.requester_id, entry.requester_name.as_deref()) {
-        (Some(id), _) => format!("<@{id}>"),
-        (None, Some(name)) => name.to_string(),
-        (None, None) => "unknown".to_string(),
-    }
+    utils::format_requester(entry.requester_id, entry.requester_name.as_deref())
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 /// Formats one history line: position, title (a link when the URL is known), requester
-/// and a relative timestamp that Discord renders in the viewer's own time, e.g.
+/// and the time of the request as a relative timestamp, which Discord renders in the
+/// viewer's own time, e.g.
 /// `3. [Title](https://...) · <@123> · <t:1700000000:R>`.
 fn format_history_line(position: usize, entry: &SongHistoryEntry) -> String {
     let mut title: String = entry.title.chars().take(HISTORY_TITLE_MAX_CHARS).collect();
@@ -179,7 +177,7 @@ fn format_history_line(position: usize, entry: &SongHistoryEntry) -> String {
     format!(
         "{position}. {title} · {} · <t:{}:R>",
         format_requester(entry),
-        entry.played_at
+        entry.requested_at
     )
 }
 
@@ -243,7 +241,7 @@ mod tests {
             duration_secs: Some(180),
             requester_id: Some(42),
             requester_name: Some("someone".to_string()),
-            played_at: 1_700_000_000,
+            requested_at: 1_700_000_000,
         }
     }
 

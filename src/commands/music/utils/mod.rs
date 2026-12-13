@@ -35,10 +35,42 @@ pub fn format_duration(duration: Duration) -> String {
     }
 }
 
+/// Formats who requested a track, for display inside an embed.
+///
+/// * A known user ID gives a mention (`<@id>`), which Discord shows as the member's
+///   current name. Mentions inside an embed do not notify anyone.
+/// * Without an ID, the stored name is used as plain text (for example "Autoplay").
+/// * `None` when neither is known.
+pub fn format_requester(id: Option<u64>, name: Option<&str>) -> Option<String> {
+    match (id, name) {
+        (Some(id), _) => Some(format!("<@{id}>")),
+        (None, Some(name)) => Some(name.to_string()),
+        (None, None) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn test_format_requester_mentions_a_known_user() {
+        assert_eq!(
+            format_requester(Some(42), Some("alice")).as_deref(),
+            Some("<@42>")
+        );
+        assert_eq!(format_requester(Some(42), None).as_deref(), Some("<@42>"));
+    }
+
+    #[test]
+    fn test_format_requester_without_id_uses_the_name() {
+        assert_eq!(
+            format_requester(None, Some("Autoplay")).as_deref(),
+            Some("Autoplay")
+        );
+        assert_eq!(format_requester(None, None), None);
+    }
 
     #[test]
     fn test_format_duration_zero_seconds() {
