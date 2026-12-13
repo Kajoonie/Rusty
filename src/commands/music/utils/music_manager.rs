@@ -26,6 +26,7 @@ use crate::utils::database::{self, SongHistoryEntry};
 
 use super::button_controls::RepeatState;
 use super::embedded_messages::{self, PlayerMessageData};
+use super::event_handlers::TrackErrorLogger;
 use super::player_repost;
 
 use crate::HTTP_CLIENT;
@@ -563,7 +564,9 @@ impl MusicManager {
         let requested_at = chrono::Utc::now().timestamp();
         let mut queued = Vec::with_capacity(tracks.len());
 
-        for (metadata, track) in Self::queue_tracks(tracks) {
+        for (metadata, mut track) in Self::queue_tracks(tracks) {
+            // Songbird reports a track that fails to load or play only as an event.
+            TrackErrorLogger::attach(&mut track, guild_id, metadata.clone());
             call.enqueue(track).await;
             // In the queue now, so it belongs in the history.
             queued.push(metadata);
