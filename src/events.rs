@@ -1,15 +1,18 @@
-//! This module handles Discord gateway events, specifically interaction events.
+//! This module handles Discord gateway events: interactions and, for the music
+//! feature, newly posted messages.
 
 #[cfg(feature = "music")]
 use serenity::all::ComponentInteraction;
 use serenity::async_trait;
 use serenity::model::application::Interaction;
+#[cfg(feature = "music")]
+use serenity::model::channel::Message;
 use serenity::prelude::*;
 #[cfg(feature = "music")]
 use tracing::error;
 
 #[cfg(feature = "music")]
-use crate::commands::music::utils::component_handlers;
+use crate::commands::music::utils::{component_handlers, player_repost};
 
 /// The main event handler struct for the bot.
 ///
@@ -33,6 +36,18 @@ impl serenity::prelude::EventHandler for Handler {
         // Without the music feature there are no components to handle.
         #[cfg(not(feature = "music"))]
         let _ = (ctx, interaction);
+    }
+
+    /// Called when a message is posted in a channel the bot can see.
+    ///
+    /// Counts guild messages posted below the music player message, so that the player
+    /// update loop can move the player back to the bottom of the channel. This runs for
+    /// every message, so it only does an in-memory lookup and makes no requests.
+    #[cfg(feature = "music")]
+    async fn message(&self, _ctx: Context, new_message: Message) {
+        if let Some(guild_id) = new_message.guild_id {
+            player_repost::record_message(guild_id, new_message.channel_id, new_message.id);
+        }
     }
 }
 
