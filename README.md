@@ -110,6 +110,7 @@ Configure the bot by editing the `.env` file in the project root. Refer to `.env
 -   `SERP_API_KEY`: Required for the `/autoplay` functionality (if `music` feature is enabled).
 -   `SPOTIFY_CLIENT_ID` & `SPOTIFY_CLIENT_SECRET`: Required for Spotify integration (if `music` feature is enabled).
     *   To get these, create an application on the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard).
+-   `MUSIC_PLAYER_REPOST_AFTER`: Number of new messages below the Music Player message after which it is reposted at the bottom of the channel (if `music` feature is enabled). Defaults to `3`; `0` turns reposting off. The player moves only while music is playing, at most once every 30 seconds, and the new message is sent without a notification.
 -   `DECTALK_PATH`: Path to the DECtalk `say` executable for the `/say` command (if `tts` feature is enabled). Defaults to `/opt/dectalk/say`. Its libraries are loaded from the `lib` directory beside it.
 -   `DECTALK_RUN_AS`: User that DECtalk runs as when the bot itself runs as root. Defaults to `nobody`. Ignored when the bot is not root. Setting it to `root` turns the privilege drop off (not recommended).
 -   `ANTHROPIC_API_KEY`: API key for the [Claude API](https://platform.claude.com/), required for the `/ask` command (if `tts` feature is enabled). Without it `/ask` replies that the key is not set. Every `/ask` is billed to this key.

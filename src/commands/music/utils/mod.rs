@@ -14,6 +14,8 @@ pub(crate) mod embedded_messages;
 pub(crate) mod event_handlers;
 /// The core manager for music playback, handling queues, voice connections, and Songbird integration.
 pub(crate) mod music_manager;
+/// Reposts the player message at the bottom of the channel once chat has pushed it up.
+pub(crate) mod player_repost;
 
 /// Formats a `std::time::Duration` into a human-readable string.
 ///

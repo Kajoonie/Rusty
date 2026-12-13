@@ -26,6 +26,7 @@ use crate::utils::database::{self, SongHistoryEntry};
 
 use super::button_controls::RepeatState;
 use super::embedded_messages::{self, PlayerMessageData};
+use super::player_repost;
 
 use crate::HTTP_CLIENT;
 use tracing::{debug, error, info, warn};
@@ -202,6 +203,8 @@ impl MusicManager {
             m.repeat_state.remove(guild_id);
         })
         .await;
+        // Also forget the count of messages below the player message and its cooldown.
+        player_repost::clear(guild_id);
     }
 
     /// Convenience method to get the `TrackHandle` of the currently playing track for a guild.
@@ -231,6 +234,8 @@ impl MusicManager {
         // Store IDs in the manager.
         Self::store_channel_id(guild_id, channel_id).await;
         Self::store_message_id(guild_id, message.id).await;
+        // Start counting the messages posted below the new player message from zero.
+        player_repost::player_message_stored(guild_id, channel_id, message.id);
 
         Ok(message.id)
     }
@@ -271,6 +276,14 @@ impl MusicManager {
         // Flip the boolean value.
         // Generate the message content (embeds + components).
         let reply = embedded_messages::music_player_message(guild_id).await?;
+
+        // If chat has pushed the player message up, post a fresh one at the bottom of the
+        // channel instead of editing it. On `None` nothing was moved: edit as usual.
+        if let Some(message_id) =
+            player_repost::repost_if_due(&http, guild_id, channel_id, &reply).await
+        {
+            return Ok(message_id);
+        }
 
         // Check if an existing message ID is stored.
         let message_id = match Self::get_message_id(guild_id).await {
