@@ -10,10 +10,11 @@ use serenity::client::Context;
 use serenity::model::id::{ChannelId, GuildId};
 use serenity::prelude::Mutex as SerenityMutex;
 use songbird::input::YoutubeDl;
-use songbird::tracks::{Track, TrackHandle, TrackQueue};
+use songbird::tracks::{Queued, Track, TrackHandle, TrackQueue};
 use songbird::{Call, Songbird};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -26,7 +27,7 @@ use crate::utils::database::{self, SongHistoryEntry};
 
 use super::button_controls::RepeatState;
 use super::embedded_messages::{self, PlayerMessageData};
-use super::event_handlers::TrackErrorLogger;
+use super::event_handlers::{Attempt, TrackFailureHandler};
 use super::player_repost;
 
 use crate::HTTP_CLIENT;
@@ -74,6 +75,21 @@ pub enum MusicError {
 
 /// A specialized `Result` type for music operations.
 pub type MusicResult<T> = Result<T, MusicError>;
+
+/// Where the retry of a failed track ended up in the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryPlacement {
+    /// It took the failed track's place at the front of the queue and was started.
+    ReplacedCurrent,
+    /// It took the failed track's place further back and plays when its turn comes.
+    ReplacedQueued,
+    /// The failed track had already left the queue, which was empty: it was started.
+    StartedInEmptyQueue,
+    /// The failed track had already left the queue: it plays after the current track.
+    AfterCurrent,
+    /// The queue was cleared before the retry was in place. It is not in the queue.
+    Dropped,
+}
 
 /// Central struct managing the state of music playback across guilds.
 #[derive(Default)]
@@ -452,6 +468,16 @@ impl MusicManager {
         }
     }
 
+    /// Starts the player message update task again, in the channel of the guild's
+    /// player message. For when the queue got a track again without a `/play`, after
+    /// the update task may have stopped because the queue was empty. Does nothing if
+    /// the guild has no player message.
+    pub async fn resume_player_updates(ctx: &Context, guild_id: GuildId) {
+        if let Some(channel_id) = Self::get_channel_id(guild_id).await {
+            Self::start_update_task(ctx, ctx.http.clone(), guild_id, channel_id).await;
+        }
+    }
+
     /// Makes the bot leave the voice channel for a given guild.
     pub async fn leave_channel(ctx: &Context, guild_id: GuildId) -> MusicResult<()> {
         // Get the Songbird instance.
@@ -526,7 +552,7 @@ impl MusicManager {
         if let Some(handler_lock) = manager.get(guild_id) {
             let queue = {
                 let mut handler = handler_lock.lock().await;
-                Self::add_to_queue(&mut handler, guild_id, inputs).await;
+                Self::add_to_queue(ctx, &mut handler, guild_id, inputs).await;
                 handler.queue().clone()
             };
             Self::store_queue(guild_id, queue).await;
@@ -558,7 +584,14 @@ impl MusicManager {
     /// Everything that goes into the music queue (`/play`, the search button, autoplay)
     /// comes through here, and nothing else writes to the history, so a track is recorded
     /// exactly once. Text-to-speech clips are played outside the queue and never get here.
-    pub async fn add_to_queue(call: &mut Call, guild_id: GuildId, tracks: Vec<TrackMetadata>) {
+    /// Neither does the retry of a failed track (see [`Self::queue_retry`]): its request
+    /// is in the history already.
+    pub async fn add_to_queue(
+        ctx: &Context,
+        call: &mut Call,
+        guild_id: GuildId,
+        tracks: Vec<TrackMetadata>,
+    ) {
         // One request, one time: taken before the tracks are handed to Songbird, which
         // can take a while for a long playlist.
         let requested_at = chrono::Utc::now().timestamp();
@@ -566,7 +599,14 @@ impl MusicManager {
 
         for (metadata, mut track) in Self::queue_tracks(tracks) {
             // Songbird reports a track that fails to load or play only as an event.
-            TrackErrorLogger::attach(&mut track, guild_id, metadata.clone());
+            // The handler must be on the track before Songbird queues it.
+            TrackFailureHandler::attach(
+                &mut track,
+                ctx,
+                guild_id,
+                metadata.clone(),
+                Attempt::First,
+            );
             call.enqueue(track).await;
             // In the queue now, so it belongs in the history.
             queued.push(metadata);
@@ -582,16 +622,106 @@ impl MusicManager {
         tracks
             .into_iter()
             .filter_map(|metadata| {
-                let Some(url) = metadata.url.clone() else {
+                let metadata = Arc::new(metadata);
+                let Some(track) = Self::track_for(&metadata) else {
                     warn!("Track metadata is missing a URL: {}", metadata.title);
                     return None;
                 };
-                let metadata = Arc::new(metadata);
-                let mut track = Track::from(YoutubeDl::new(HTTP_CLIENT.clone(), url));
-                track.user_data = metadata.clone();
                 Some((metadata, track))
             })
             .collect()
+    }
+
+    /// Builds a new Songbird track that plays `metadata`'s URL and carries `metadata` as
+    /// its `user_data`. `None` if the metadata has no URL.
+    ///
+    /// Songbird looks the URL up with `yt-dlp` when the track is made playable, so
+    /// every track built here gets a stream URL of its own.
+    pub(super) fn track_for(metadata: &Arc<TrackMetadata>) -> Option<Track> {
+        let url = metadata.url.clone()?;
+        let mut track = Track::from(YoutubeDl::new(HTTP_CLIENT.clone(), url));
+        track.user_data = metadata.clone();
+        Some(track)
+    }
+
+    /// The position in a track of the given length at which Songbird should start
+    /// loading the track behind it: 5 seconds before the end, as Songbird itself
+    /// chooses in `Call::enqueue`. `None` (no preloading) if the length is unknown.
+    pub(super) fn preload_time(duration: Option<Duration>) -> Option<Duration> {
+        duration.map(|duration| duration.saturating_sub(Duration::from_secs(5)))
+    }
+
+    /// Puts `retry`, a fresh copy of the track `failed`, into the queue in the place
+    /// of `failed`, and says where it ended up.
+    ///
+    /// The retry is not recorded in the song history and must carry its failure
+    /// handler already. Nothing here waits, so the lock on `call` is held only briefly.
+    ///
+    /// Songbird attaches the handlers that advance its queue only to a track that goes
+    /// through `enqueue`, which also puts the track at the back. So the retry is queued
+    /// that way first, with the preload time given (`Call::enqueue` would run `yt-dlp`
+    /// to find it), and is then moved into place.
+    pub(super) fn queue_retry(
+        call: &mut Call,
+        failed: &TrackHandle,
+        retry: Track,
+        preload_time: Option<Duration>,
+    ) -> RetryPlacement {
+        let retry = call.enqueue_with_preload(retry, preload_time);
+
+        call.queue()
+            .modify_queue(|queue| Self::place_retry(queue, failed, &retry))
+    }
+
+    /// Moves `retry` from wherever it is in the queue to the place of `failed`.
+    ///
+    /// * `failed` is still in the queue (the normal case): the retry replaces it. A
+    ///   failed track is finished, so Songbird's queue will neither start nor drop
+    ///   whatever is in its place: a retry that lands at the front is started here.
+    /// * `failed` is gone (Songbird's queue has moved on, or it was removed): the retry
+    ///   goes directly behind the current track, which is not interrupted. In an empty
+    ///   queue it is the current track; Songbird started it when it was queued.
+    ///
+    /// Called with the queue locked, so Songbird's queue cannot advance half-way.
+    fn place_retry(
+        queue: &mut VecDeque<Queued>,
+        failed: &TrackHandle,
+        retry: &TrackHandle,
+    ) -> RetryPlacement {
+        let position_of = |queue: &VecDeque<Queued>, track: &TrackHandle| {
+            queue
+                .iter()
+                .position(|queued| queued.uuid() == track.uuid())
+        };
+
+        // Out first, so the positions below are those of the queue without the retry.
+        let Some(retry) = position_of(queue, retry).and_then(|index| queue.remove(index)) else {
+            return RetryPlacement::Dropped;
+        };
+
+        match position_of(queue, failed) {
+            Some(index) => {
+                // The failed track's handle is dead: there is nothing left to stop.
+                queue[index] = retry;
+                if index == 0 {
+                    drop(queue[0].play());
+                    RetryPlacement::ReplacedCurrent
+                } else {
+                    RetryPlacement::ReplacedQueued
+                }
+            }
+            None if queue.is_empty() => {
+                // Already started by Songbird if the queue was empty when it went in;
+                // this covers a queue that only emptied since.
+                drop(retry.play());
+                queue.push_back(retry);
+                RetryPlacement::StartedInEmptyQueue
+            }
+            None => {
+                queue.insert(1, retry);
+                RetryPlacement::AfterCurrent
+            }
+        }
     }
 
     /// Builds the history entries for tracks that were just added to the queue: one per
@@ -816,6 +946,165 @@ mod tests {
         let entries = MusicManager::history_entries(&queued, 1_700_000_000);
         let recorded_titles: Vec<&str> = entries.iter().map(|e| e.title.as_str()).collect();
         assert_eq!(recorded_titles, queued_titles);
+    }
+
+    #[test]
+    fn test_track_for_carries_the_same_metadata() {
+        let metadata = Arc::new(requested_track("abc"));
+
+        let track = MusicManager::track_for(&metadata).expect("the metadata has a URL");
+
+        let attached = track
+            .user_data
+            .clone()
+            .downcast::<TrackMetadata>()
+            .expect("the metadata is attached as user data");
+        assert!(Arc::ptr_eq(&attached, &metadata));
+    }
+
+    #[test]
+    fn test_track_for_needs_a_url() {
+        assert!(MusicManager::track_for(&Arc::new(TrackMetadata::default())).is_none());
+    }
+
+    #[test]
+    fn test_preload_time_is_five_seconds_before_the_end() {
+        let secs = std::time::Duration::from_secs;
+
+        assert_eq!(MusicManager::preload_time(Some(secs(213))), Some(secs(208)));
+        // Shorter than the lead time: the next track is loaded from the start.
+        assert_eq!(MusicManager::preload_time(Some(secs(3))), Some(secs(0)));
+        // Unknown length: no preloading, as in Songbird.
+        assert_eq!(MusicManager::preload_time(None), None);
+    }
+
+    /// Test helper: a Songbird call that is not connected to anything, with its own
+    /// scheduler so nothing outlives the test's runtime. Tracks queued on it never
+    /// progress, but its queue is the real one.
+    fn unconnected_call() -> Call {
+        use songbird::driver::{Scheduler, SchedulerConfig};
+
+        let config =
+            songbird::Config::default().scheduler(Scheduler::new(SchedulerConfig::default()));
+        Call::standalone_from_config(GuildId::new(1), UserId::new(2), config)
+    }
+
+    /// Test helper: a track for `title` that is not in any queue yet.
+    fn track_titled(title: &str) -> Track {
+        MusicManager::track_for(&Arc::new(requested_track(title))).expect("has a URL")
+    }
+
+    /// Test helper: queues a track the way Songbird does it, at the back.
+    fn enqueue(call: &mut Call, title: &str) -> TrackHandle {
+        call.enqueue_with_preload(track_titled(title), None)
+    }
+
+    /// Test helper: the titles in the call's queue, front first.
+    fn queued_titles(call: &Call) -> Vec<String> {
+        call.queue()
+            .current_queue()
+            .iter()
+            .map(|track| track.data::<TrackMetadata>().title.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_retry_takes_the_place_of_a_failed_current_track() {
+        let mut call = unconnected_call();
+        let failed = enqueue(&mut call, "failed");
+        enqueue(&mut call, "second");
+        enqueue(&mut call, "third");
+
+        let placement = MusicManager::queue_retry(&mut call, &failed, track_titled("retry"), None);
+
+        assert_eq!(placement, RetryPlacement::ReplacedCurrent);
+        assert_eq!(queued_titles(&call), ["retry", "second", "third"]);
+    }
+
+    /// The failed track is replaced, never removed first: the queue is not empty at any
+    /// point, so the player update task has no reason to stop.
+    #[tokio::test]
+    async fn test_retry_of_the_only_track_is_the_current_track() {
+        let mut call = unconnected_call();
+        let failed = enqueue(&mut call, "failed");
+
+        let placement = MusicManager::queue_retry(&mut call, &failed, track_titled("retry"), None);
+
+        assert_eq!(placement, RetryPlacement::ReplacedCurrent);
+        assert_eq!(queued_titles(&call), ["retry"]);
+    }
+
+    /// A track can fail while it is preloaded, behind the track that is still playing.
+    #[tokio::test]
+    async fn test_retry_takes_the_place_of_a_failed_upcoming_track() {
+        let mut call = unconnected_call();
+        enqueue(&mut call, "playing");
+        let failed = enqueue(&mut call, "failed");
+        enqueue(&mut call, "third");
+
+        let placement = MusicManager::queue_retry(&mut call, &failed, track_titled("retry"), None);
+
+        assert_eq!(placement, RetryPlacement::ReplacedQueued);
+        assert_eq!(queued_titles(&call), ["playing", "retry", "third"]);
+    }
+
+    /// If the queue has already moved on from the failed track, the retry does not
+    /// interrupt the track that is playing now: it goes right behind it.
+    #[tokio::test]
+    async fn test_retry_goes_next_when_the_failed_track_has_left_the_queue() {
+        let mut call = unconnected_call();
+        let failed = enqueue(&mut call, "failed");
+        enqueue(&mut call, "playing");
+        enqueue(&mut call, "third");
+        drop(call.queue().dequeue(0));
+
+        let placement = MusicManager::queue_retry(&mut call, &failed, track_titled("retry"), None);
+
+        assert_eq!(placement, RetryPlacement::AfterCurrent);
+        assert_eq!(queued_titles(&call), ["playing", "retry", "third"]);
+    }
+
+    #[tokio::test]
+    async fn test_retry_goes_last_behind_a_single_playing_track() {
+        let mut call = unconnected_call();
+        let failed = enqueue(&mut call, "failed");
+        enqueue(&mut call, "playing");
+        drop(call.queue().dequeue(0));
+
+        let placement = MusicManager::queue_retry(&mut call, &failed, track_titled("retry"), None);
+
+        assert_eq!(placement, RetryPlacement::AfterCurrent);
+        assert_eq!(queued_titles(&call), ["playing", "retry"]);
+    }
+
+    #[tokio::test]
+    async fn test_retry_starts_an_empty_queue() {
+        let mut call = unconnected_call();
+        let failed = enqueue(&mut call, "failed");
+        drop(call.queue().dequeue(0));
+
+        let placement = MusicManager::queue_retry(&mut call, &failed, track_titled("retry"), None);
+
+        assert_eq!(placement, RetryPlacement::StartedInEmptyQueue);
+        assert_eq!(queued_titles(&call), ["retry"]);
+    }
+
+    /// The queue can be cleared (the eject button) between the retry being queued and
+    /// it being moved into place. It is then gone, and the queue is left alone.
+    #[tokio::test]
+    async fn test_retry_that_was_removed_again_is_dropped() {
+        let mut call = unconnected_call();
+        let failed = enqueue(&mut call, "failed");
+        enqueue(&mut call, "second");
+        let retry = enqueue(&mut call, "retry");
+        drop(call.queue().dequeue(2));
+
+        let placement = call
+            .queue()
+            .modify_queue(|queue| MusicManager::place_retry(queue, &failed, &retry));
+
+        assert_eq!(placement, RetryPlacement::Dropped);
+        assert_eq!(queued_titles(&call), ["failed", "second"]);
     }
 
     #[test]
