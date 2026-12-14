@@ -91,6 +91,45 @@ pub enum RetryPlacement {
     Dropped,
 }
 
+/// What the player update task does in one cycle.
+///
+/// Decided before the player message is redrawn, not after: a track can end while
+/// Discord is being asked to edit the message, and a task that only then found the
+/// queue empty would stop with that track still shown as playing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateCycle {
+    /// Tracks are queued: redraw the message and run again after the pause.
+    Continue,
+    /// The queue is empty: redraw the message once more, which shows that nothing is
+    /// playing, and stop.
+    LastRedraw,
+    /// The bot has left the voice channel, and its player message is deleted with
+    /// that: stop without a redraw, which could at most post the message anew.
+    Stop,
+}
+
+impl UpdateCycle {
+    /// Decides the cycle from whether the queue of the guild's voice call is empty.
+    /// `None` when the guild has no voice call.
+    fn decide(queue_is_empty: Option<bool>) -> Self {
+        match queue_is_empty {
+            Some(false) => Self::Continue,
+            Some(true) => Self::LastRedraw,
+            None => Self::Stop,
+        }
+    }
+
+    /// Whether the player message is redrawn in this cycle.
+    fn redraws(self) -> bool {
+        self != Self::Stop
+    }
+
+    /// Whether the task runs another cycle after this one.
+    fn continues(self) -> bool {
+        self == Self::Continue
+    }
+}
+
 /// Central struct managing the state of music playback across guilds.
 #[derive(Default)]
 pub struct MusicManager {
@@ -383,7 +422,8 @@ impl MusicManager {
     /// Spawns and manages a background task that periodically updates the player message.
     /// Stops any existing update task for the guild before starting a new one.
     /// The task runs every 5 seconds and stops automatically if the queue becomes empty
-    /// or the bot leaves the voice channel.
+    /// or the bot leaves the voice channel. Before it stops for an empty queue it redraws
+    /// the message once more, so that the message shows nothing is playing.
     async fn start_update_task(
         ctx: &Context,
         http: Arc<serenity::Http>,
@@ -401,41 +441,50 @@ impl MusicManager {
         let task = tokio::spawn(async move {
             // Loop indefinitely until a break condition is met.
             loop {
-                debug!("Attempting to send/update message for guild {}", guild_id);
-
-                // Create a new scope for the lock to ensure it's released after use
-                let message_result =
-                    Self::send_or_update_message(http.clone(), guild_id, channel_id).await;
-
-                // Log success or warning on failure.
-                match message_result {
-                    Ok(_) => info!("Successfully updated player message for guild {}", guild_id),
-                    Err(e) => {
-                        warn!(
-                            "Error updating music player message for guild {}: {}",
-                            guild_id, e
-                        );
-                    }
-                }
-
-                // Check if the task should continue running.
-                let should_continue = match Self::get_call(&ctx, guild_id).await {
+                // Check if the task should continue running. This is decided before the
+                // redraw and acted on after it: a queue found empty here is drawn as
+                // "nothing playing" below, and a queue that empties during the redraw is
+                // found empty, and drawn so, by the next cycle.
+                let queue_is_empty = match Self::get_call(&ctx, guild_id).await {
                     // Continue if a call handler exists and its queue is not empty.
-                    Ok(call_handler) => !call_handler.lock().await.queue().is_empty(),
+                    Ok(call_handler) => Some(call_handler.lock().await.queue().is_empty()),
                     // Stop if no call handler exists (bot left channel).
                     Err(_) => {
                         info!(
                             "Stopping update task for guild {} as no call is available.",
                             guild_id
                         );
-                        false
+                        None
                     }
                 };
+                let cycle = UpdateCycle::decide(queue_is_empty);
+                let should_continue = cycle.continues();
 
                 debug!(
                     "Update task continue check for guild {}: {}",
                     guild_id, should_continue
                 );
+
+                if cycle.redraws() {
+                    debug!("Attempting to send/update message for guild {}", guild_id);
+
+                    // Create a new scope for the lock to ensure it's released after use
+                    let message_result =
+                        Self::send_or_update_message(http.clone(), guild_id, channel_id).await;
+
+                    // Log success or warning on failure.
+                    match message_result {
+                        Ok(_) => {
+                            info!("Successfully updated player message for guild {}", guild_id)
+                        }
+                        Err(e) => {
+                            warn!(
+                                "Error updating music player message for guild {}: {}",
+                                guild_id, e
+                            );
+                        }
+                    }
+                }
 
                 // If the loop should not continue, break out.
                 if !should_continue {
@@ -862,6 +911,32 @@ mod tests {
 
         // Clean up state for other tests if necessary (though LazyLock persists)
         with_manager_mut(|m| m.show_queue.remove(&guild_id)).await;
+    }
+
+    #[test]
+    fn test_update_cycle_with_tracks_queued_redraws_and_continues() {
+        let cycle = UpdateCycle::decide(Some(false));
+
+        assert!(cycle.redraws());
+        assert!(cycle.continues());
+    }
+
+    /// The last redraw is what replaces the finished track with "nothing playing".
+    #[test]
+    fn test_update_cycle_with_an_empty_queue_redraws_once_more_and_stops() {
+        let cycle = UpdateCycle::decide(Some(true));
+
+        assert!(cycle.redraws());
+        assert!(!cycle.continues());
+    }
+
+    /// Without a voice call the player message is gone: a redraw would post a new one.
+    #[test]
+    fn test_update_cycle_without_a_call_stops_without_a_redraw() {
+        let cycle = UpdateCycle::decide(None);
+
+        assert!(!cycle.redraws());
+        assert!(!cycle.continues());
     }
 
     #[tokio::test]
