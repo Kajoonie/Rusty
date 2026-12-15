@@ -103,7 +103,23 @@ async fn handle_music_eject(
 
     // Stop playback and clear the queue.
     if let Some(queue) = MusicManager::get_queue(&guild_id).await {
+        let title = queue
+            .current()
+            .map(|track| track.data::<TrackMetadata>().title.clone());
+        let queue_len_before = queue.len();
+
         queue.stop();
+
+        info!(
+            "{}",
+            button_log_line(
+                "Stop",
+                guild_id,
+                title.as_deref(),
+                queue_len_before,
+                queue.len()
+            )
+        );
     }
 
     // Attempt to leave the voice channel.
@@ -163,15 +179,34 @@ async fn handle_next(
     interaction: &mut ComponentInteraction,
     guild_id: GuildId,
 ) -> ButtonInteractionResult {
-    // Get the handle for the currently playing track.
-    let current_track_opt = MusicManager::get_current_track(&guild_id).await;
+    // Get the queue and the handle for the currently playing track.
+    let queue = MusicManager::get_queue(&guild_id).await;
+    let current_track_opt = queue.as_ref().and_then(|queue| queue.current());
 
-    if let Some(track) = current_track_opt {
+    if let (Some(queue), Some(track)) = (queue, current_track_opt) {
+        let queue_len_before = queue.len();
+
         // Stop the track. The event handler will trigger the next song.
-        track.stop()?;
+        let stopped = track.stop();
 
         // Short delay to allow Songbird event handlers to potentially update state.
-        sleep(Duration::from_millis(100)).await;
+        if stopped.is_ok() {
+            sleep(Duration::from_millis(100)).await;
+        }
+
+        // Logged also when the track could not be stopped: a queue that is as long
+        // after the skip as before it has not moved on.
+        info!(
+            "{}",
+            button_log_line(
+                "Skip",
+                guild_id,
+                Some(&track.data::<TrackMetadata>().title),
+                queue_len_before,
+                queue.len()
+            )
+        );
+        stopped?;
 
         // Update the original message.
         update_player_message(ctx, interaction).await
@@ -179,6 +214,26 @@ async fn handle_next(
         // Send error if no track is playing.
         error_followup(ctx, interaction, "No track is currently playing to skip.").await
     }
+}
+
+/// Builds the log line for a press of the skip button ("Skip") or the eject button
+/// ("Stop"): the track that was current, and how long the queue was before the press
+/// and after it had been handled. The current track counts as part of the queue.
+///
+/// The title is quoted and escaped, and the user who pressed the button is left out.
+fn button_log_line(
+    button: &str,
+    guild_id: GuildId,
+    title: Option<&str>,
+    queue_len_before: usize,
+    queue_len_after: usize,
+) -> String {
+    let title = title.map_or_else(|| "<none>".to_string(), |title| format!("{title:?}"));
+
+    format!(
+        "{button} pressed in guild {guild_id}: title={title} \
+         queue_len_before={queue_len_before} queue_len_after={queue_len_after}"
+    )
 }
 
 /// Handles the queue toggle button interaction.
@@ -372,4 +427,51 @@ async fn error_followup(
         )
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_skip_log_line() {
+        assert_eq!(
+            button_log_line(
+                "Skip",
+                GuildId::new(81384788765712384),
+                Some("STESY | \"We Like To Party\""),
+                3,
+                2,
+            ),
+            "Skip pressed in guild 81384788765712384: \
+             title=\"STESY | \\\"We Like To Party\\\"\" \
+             queue_len_before=3 queue_len_after=2"
+        );
+    }
+
+    /// The eject button clears the queue, whatever was in it.
+    #[test]
+    fn test_stop_log_line() {
+        assert_eq!(
+            button_log_line("Stop", GuildId::new(7), Some("Some Song"), 4, 0),
+            "Stop pressed in guild 7: title=\"Some Song\" queue_len_before=4 queue_len_after=0"
+        );
+    }
+
+    /// Eject can be pressed with nothing in the queue.
+    #[test]
+    fn test_log_line_without_a_current_track() {
+        assert_eq!(
+            button_log_line("Stop", GuildId::new(7), None, 0, 0),
+            "Stop pressed in guild 7: title=<none> queue_len_before=0 queue_len_after=0"
+        );
+    }
+
+    /// A title is free text from YouTube; the log entry stays on one line.
+    #[test]
+    fn test_log_line_is_a_single_line() {
+        let line = button_log_line("Skip", GuildId::new(1), Some("Two\nlines"), 2, 1);
+
+        assert_eq!(line.lines().count(), 1, "{line}");
+    }
 }

@@ -3,13 +3,14 @@
 //! and retrying tracks that fail to play.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::commands::music::audio_sources::{track_metadata::TrackMetadata, youtube::YoutubeApi};
 use poise::serenity_prelude as serenity;
 use serenity::async_trait;
 use songbird::events::EventData;
-use songbird::tracks::{PlayError, PlayMode, Track, TrackHandle, TrackState};
+use songbird::tracks::{PlayError, PlayMode, ReadyState, Track, TrackHandle, TrackState};
 use tracing::{error, info, warn};
 
 use super::{
@@ -143,6 +144,40 @@ fn failure_action(attempt: Attempt, playing: &PlayMode) -> Option<FailureAction>
     }
 }
 
+/// Whether the error in `state` is the error of another track.
+///
+/// Songbird can mix up two tracks that end in the same pass of its mixer (the
+/// [`held_failure`](super::held_failure) module has the details). A track that played
+/// to its end then gets its `TrackEvent::End` with the other track's error in its
+/// state, as if it had failed itself.
+///
+/// The mix-up that was seen is with a track that could not be made playable, and that
+/// can be told apart. Songbird makes a track playable once, before it plays: a `Create`
+/// or `Parse` error of its own is reported while the track is still `Preparing`. A
+/// track that is `Playable` cannot have such an error. (Seeking makes a track playable
+/// anew, but Songbird sets it back to `Preparing` first.)
+fn is_another_tracks_error(state: &TrackState) -> bool {
+    matches!(
+        &state.playing,
+        PlayMode::Errored(PlayError::Create(_) | PlayError::Parse(_))
+    ) && state.ready == ReadyState::Playable
+}
+
+/// Remembers whether the failure of one track has been dealt with.
+///
+/// Songbird runs a track's `End` handlers once. When it mixes up two tracks (see
+/// [`is_another_tracks_error`]) it can run them again, and a track must never be
+/// retried twice. Clones share the memory.
+#[derive(Clone, Default)]
+struct DealtWith(Arc<AtomicBool>);
+
+impl DealtWith {
+    /// `true` the first time it is asked, `false` every time after that.
+    fn first_time(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
+    }
+}
+
 /// A Songbird event handler that deals with a queued track that fails: it logs why,
 /// retries the track once, and tells the channel if the retry fails as well.
 ///
@@ -162,6 +197,11 @@ fn failure_action(attempt: Attempt, playing: &PlayMode) -> Option<FailureAction>
 /// and are awaited one by one, so this handler, added before the track is queued, is
 /// done before the queue looks at the failed track. Songbird does not define whether
 /// `Error` handlers run before or after `End` handlers.
+///
+/// Two guards keep a mix-up inside Songbird from being acted on. A track is dealt with
+/// at most once, however often Songbird runs this handler for it, and an error that
+/// cannot be the track's own (see [`is_another_tracks_error`]) is logged and otherwise
+/// ignored: the track played to its end, so it is not retried.
 #[derive(Clone)]
 pub struct TrackFailureHandler {
     /// The Serenity context: the way to the voice call, and to Discord for the notice.
@@ -172,6 +212,8 @@ pub struct TrackFailureHandler {
     track_metadata: Arc<TrackMetadata>,
     /// Whether the track is the original or its retry.
     attempt: Attempt,
+    /// Whether the track's failure has been dealt with already.
+    dealt_with: DealtWith,
 }
 
 impl TrackFailureHandler {
@@ -192,6 +234,7 @@ impl TrackFailureHandler {
                     guild_id,
                     track_metadata,
                     attempt,
+                    dealt_with: DealtWith::default(),
                 },
             ),
             Duration::ZERO,
@@ -333,6 +376,22 @@ impl songbird::EventHandler for TrackFailureHandler {
                     continue;
                 };
 
+                if !self.dealt_with.first_time() {
+                    warn!(
+                        "{}",
+                        ran_again_log_line(self.guild_id, &self.track_metadata)
+                    );
+                    continue;
+                }
+
+                if is_another_tracks_error(state) {
+                    error!(
+                        "{}",
+                        another_tracks_error_log_line(self.guild_id, &self.track_metadata, state)
+                    );
+                    continue;
+                }
+
                 error!(
                     "{}",
                     track_error_log_line(self.guild_id, &self.track_metadata, state)
@@ -421,6 +480,38 @@ fn not_retried_log_line(
         why,
         track_log_fields(metadata)
     )
+}
+
+/// Builds the log line for a track whose failure handler was run again by Songbird.
+fn ran_again_log_line(guild_id: serenity::GuildId, metadata: &TrackMetadata) -> String {
+    format!(
+        "Songbird reported the end of a failed music track in guild {} again, ignored: {}",
+        guild_id,
+        track_log_fields(metadata)
+    )
+}
+
+/// Builds the log line for a track that played to its end and was handed the error of
+/// another track (see [`is_another_tracks_error`]). The track's own state is logged
+/// with it, as in [`track_error_log_line`].
+fn another_tracks_error_log_line(
+    guild_id: serenity::GuildId,
+    metadata: &TrackMetadata,
+    state: &TrackState,
+) -> String {
+    let track = format!(
+        "Music track in guild {} ended and is not retried, Songbird gave it the error of \
+         another track that ended at the same time: {} ready={:?} position={:?}",
+        guild_id,
+        track_log_fields(metadata),
+        state.ready,
+        state.position,
+    );
+
+    match &state.playing {
+        PlayMode::Errored(e) => format!("{track} error={:?} detail={:?}", e.to_string(), e),
+        other => format!("{track} playing={other:?}"),
+    }
 }
 
 /// Builds the log line for a failed track: where it failed, which track it was, how far
@@ -540,25 +631,154 @@ mod tests {
         assert!(!line.contains("4242"), "{line}");
     }
 
-    /// An HTTP status that Songbird got when opening the stream ends up in the line, and
-    /// a track that failed part-way through says how far it had got.
+    /// An HTTP status that Songbird got when opening the stream ends up in the line.
     #[test]
-    fn test_log_line_for_a_failure_during_playback() {
+    fn test_log_line_for_a_refused_download() {
         let state = TrackState {
-            playing: PlayMode::Errored(PlayError::Create(Arc::new(AudioStreamError::Fail(
-                "failed with http status code: 403 Forbidden".into(),
-            )))),
-            ready: ReadyState::Playable,
-            position: Duration::from_secs(83),
+            playing: refused_download(),
+            ready: ReadyState::Preparing,
             ..Default::default()
         };
 
         let line = track_error_log_line(serenity::GuildId::new(1), &requested_track(), &state);
 
-        assert!(line.contains("ready=Playable position=83s"), "{line}");
+        assert!(line.contains("ready=Preparing position=0ns"), "{line}");
         assert!(
             line.contains("detail=Create(Fail(\"failed with http status code: 403 Forbidden\"))"),
             "{line}"
+        );
+    }
+
+    /// A track that failed part-way through says how far it had got.
+    #[test]
+    fn test_log_line_for_a_failure_during_playback() {
+        let line = track_error_log_line(
+            serenity::GuildId::new(1),
+            &requested_track(),
+            &failed_while_playing(Duration::from_secs(83)),
+        );
+
+        assert!(line.contains("ready=Playable position=83s"), "{line}");
+        assert!(
+            line.contains("detail=Decode(DecodeError(\"bad frame\"))"),
+            "{line}"
+        );
+    }
+
+    /// Test helper: the state Songbird reports for a track whose stream could not be
+    /// decoded any further at `position`.
+    fn failed_while_playing(position: Duration) -> TrackState {
+        TrackState {
+            playing: PlayMode::Errored(PlayError::Decode(Arc::new(
+                symphonia::core::errors::Error::DecodeError("bad frame"),
+            ))),
+            ready: ReadyState::Playable,
+            position,
+            ..Default::default()
+        }
+    }
+
+    /// Test helper: the state Songbird handed the track that had played to its end in
+    /// production, when the download of the track behind it was refused.
+    fn ended_with_the_next_tracks_error() -> TrackState {
+        TrackState {
+            playing: refused_download(),
+            ready: ReadyState::Playable,
+            position: Duration::from_millis(203_580),
+            ..Default::default()
+        }
+    }
+
+    /// The case from production: the track played all 203.58 s of its length, and its
+    /// state carried the refused download of the track that was preloaded behind it.
+    #[test]
+    fn test_lookup_error_of_a_playable_track_is_another_tracks() {
+        assert!(is_another_tracks_error(&ended_with_the_next_tracks_error()));
+
+        // A stream that could not be parsed is not the error of a playable track either.
+        let unparsed = TrackState {
+            playing: PlayMode::Errored(PlayError::Parse(Arc::new(
+                symphonia::core::errors::Error::Unsupported("format"),
+            ))),
+            ..ended_with_the_next_tracks_error()
+        };
+        assert!(is_another_tracks_error(&unparsed));
+    }
+
+    /// A track's own failures are told apart from that: a lookup fails before the track
+    /// is playable, and a playable track fails with a decoding error.
+    #[test]
+    fn test_own_errors_are_not_another_tracks() {
+        for own in [
+            failed_while_preparing(yt_dlp_failure()),
+            TrackState {
+                playing: refused_download(),
+                ready: ReadyState::Preparing,
+                ..Default::default()
+            },
+            failed_while_playing(Duration::from_secs(83)),
+        ] {
+            assert!(!is_another_tracks_error(&own), "{own:?}");
+        }
+    }
+
+    /// A track that did not fail has no error at all, its own or another's.
+    #[test]
+    fn test_track_without_an_error_has_not_another_tracks() {
+        for playing in [PlayMode::End, PlayMode::Stop, PlayMode::Play] {
+            let state = TrackState {
+                playing,
+                ready: ReadyState::Playable,
+                position: Duration::from_secs(83),
+                ..Default::default()
+            };
+
+            assert!(!is_another_tracks_error(&state), "{state:?}");
+        }
+    }
+
+    /// In production Songbird ran the handler twice for one track, 0.1 ms apart, and
+    /// each run queued a retry. Only the first run may act, also for a handler that was
+    /// cloned for the task that queues the retry.
+    #[test]
+    fn test_a_track_is_dealt_with_once() {
+        let dealt_with = DealtWith::default();
+        let clone = dealt_with.clone();
+
+        assert!(dealt_with.first_time());
+        assert!(!dealt_with.first_time());
+        assert!(!clone.first_time());
+
+        // Another track has a memory of its own.
+        assert!(DealtWith::default().first_time());
+    }
+
+    #[test]
+    fn test_another_tracks_error_log_line() {
+        assert_eq!(
+            another_tracks_error_log_line(
+                serenity::GuildId::new(7),
+                &requested_track(),
+                &ended_with_the_next_tracks_error(),
+            ),
+            "Music track in guild 7 ended and is not retried, Songbird gave it the error of \
+             another track that ended at the same time: \
+             title=\"Rick Astley - \\\"Never Gonna Give You Up\\\"\" \
+             url=\"https://www.youtube.com/watch?v=dQw4w9WgXcQ\" \
+             ready=Playable position=203.58s \
+             error=\"runtime error while playing track: input creation [failed to create \
+             audio: failed with http status code: 403 Forbidden]\" \
+             detail=Create(Fail(\"failed with http status code: 403 Forbidden\"))"
+        );
+    }
+
+    #[test]
+    fn test_ran_again_log_line() {
+        assert_eq!(
+            ran_again_log_line(serenity::GuildId::new(7), &requested_track()),
+            "Songbird reported the end of a failed music track in guild 7 again, ignored: \
+             title=\"Rick Astley - \\\"Never Gonna Give You Up\\\"\" \
+             url=\"https://www.youtube.com/watch?v=dQw4w9WgXcQ\""
         );
     }
 
@@ -723,6 +943,8 @@ mod tests {
             retry_log_line(guild_id, &metadata, RetryPlacement::AfterCurrent),
             gave_up_log_line(guild_id, &metadata),
             not_retried_log_line(guild_id, &metadata, "the queue was cleared"),
+            ran_again_log_line(guild_id, &metadata),
+            another_tracks_error_log_line(guild_id, &metadata, &ended_with_the_next_tracks_error()),
         ];
 
         for line in lines {

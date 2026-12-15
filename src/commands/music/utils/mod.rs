@@ -12,6 +12,8 @@ pub(crate) mod component_handlers;
 pub(crate) mod embedded_messages;
 /// Contains event handlers specific to the music feature (e.g., Songbird events).
 pub(crate) mod event_handlers;
+/// Keeps a queued track's failed lookup back until the track is started.
+pub(crate) mod held_failure;
 /// The core manager for music playback, handling queues, voice connections, and Songbird integration.
 pub(crate) mod music_manager;
 /// Reposts the player message at the bottom of the channel once chat has pushed it up.
