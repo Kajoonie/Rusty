@@ -28,6 +28,7 @@ use crate::utils::database::{self, SongHistoryEntry};
 use super::button_controls::RepeatState;
 use super::embedded_messages::{self, PlayerMessageData};
 use super::event_handlers::{Attempt, TrackFailureHandler};
+use super::held_failure;
 use super::player_repost;
 
 use crate::HTTP_CLIENT;
@@ -686,9 +687,15 @@ impl MusicManager {
     ///
     /// Songbird looks the URL up with `yt-dlp` when the track is made playable, so
     /// every track built here gets a stream URL of its own.
+    ///
+    /// Songbird does that for the next track while the current one is still playing. A
+    /// lookup that fails then is kept from Songbird until the track is started (see the
+    /// [`held_failure`] module): the failure is reported, and the track retried, when
+    /// its turn has come.
     pub(super) fn track_for(metadata: &Arc<TrackMetadata>) -> Option<Track> {
         let url = metadata.url.clone()?;
-        let mut track = Track::from(YoutubeDl::new(HTTP_CLIENT.clone(), url));
+        let mut track =
+            held_failure::track_holding_failure(YoutubeDl::new(HTTP_CLIENT.clone(), url));
         track.user_data = metadata.clone();
         Some(track)
     }
