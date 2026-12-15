@@ -4138,7 +4138,7 @@ dependencies = [
 [[package]]
 name = "songbird"
 version = "0.5.0"
-source = "git+https://github.com/serenity-rs/songbird?branch=next#14174165de616ca09bd12df9f8c0b1be25900279"
+source = "git+https://github.com/Kajoonie/songbird?branch=fix%2Ffinished-track-event-index-0.5#fe79f618ca301c9915e7d2eb7a7d50ccf700b0ea"
 dependencies = [
  "aead",
  "aes-gcm",
