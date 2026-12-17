@@ -126,7 +126,7 @@ const CALL_LOCK_WAIT: Duration = Duration::from_millis(250);
 enum FailureAction {
     /// Queue it once more, with a fresh lookup.
     Retry,
-    /// Leave it out and tell the channel.
+    /// Leave it out and say so in the player message.
     GiveUp,
 }
 
@@ -144,7 +144,7 @@ fn failure_action(attempt: Attempt, playing: &PlayMode) -> Option<FailureAction>
 }
 
 /// A Songbird event handler that deals with a queued track that fails: it logs why,
-/// retries the track once, and tells the channel if the retry fails as well.
+/// retries the track once, and has the player message say so if the retry fails as well.
 ///
 /// Songbird does not log these errors itself. It makes a queued track playable lazily
 /// (it runs `yt-dlp`, opens the HTTP stream and probes it), and when that or the later
@@ -164,7 +164,7 @@ fn failure_action(attempt: Attempt, playing: &PlayMode) -> Option<FailureAction>
 /// `Error` handlers run before or after `End` handlers.
 #[derive(Clone)]
 pub struct TrackFailureHandler {
-    /// The Serenity context: the way to the voice call, and to Discord for the notice.
+    /// The Serenity context: the way to the voice call and the player message.
     ctx: serenity::Context,
     /// The ID of the guild the track was queued in.
     guild_id: serenity::GuildId,
@@ -285,40 +285,16 @@ impl TrackFailureHandler {
         );
     }
 
-    /// Gives up on a track whose retry failed too: logs it and posts a short notice in
-    /// the channel of the player message.
+    /// Gives up on a track whose retry failed too: logs it and leaves a note for the
+    /// player message, which shows it from its next redraw on. Nothing is posted.
     ///
-    /// The notice is sent from a task of its own, so Songbird's queue is not held up by
-    /// a request to Discord and moves on to the next track at once.
-    fn give_up(&self, playing: &PlayMode) {
+    /// Recorded before the handler returns, so before Songbird's queue drops the track:
+    /// the last redraw, made once the queue is empty, is then sure to show it.
+    async fn give_up(&self, playing: &PlayMode) {
         warn!("{}", gave_up_log_line(self.guild_id, &self.track_metadata));
 
-        let notice = failure_notice(&self.track_metadata.title, playing);
-        let (ctx, guild_id) = (self.ctx.clone(), self.guild_id);
-
-        tokio::spawn(async move {
-            let Some(channel_id) = MusicManager::get_channel_id(guild_id).await else {
-                warn!(
-                    "No player message channel is known for guild {}, not posting: {}",
-                    guild_id, notice
-                );
-                return;
-            };
-
-            // Sent without a notification, like the player message itself, and with
-            // mentions switched off: the title is free text.
-            let message = serenity::CreateMessage::new()
-                .content(notice)
-                .allowed_mentions(serenity::CreateAllowedMentions::new())
-                .flags(serenity::MessageFlags::SUPPRESS_NOTIFICATIONS);
-
-            if let Err(e) = channel_id.send_message(&ctx.http, message).await {
-                warn!(
-                    "Failed to post the failed track notice in channel {} of guild {}: {}",
-                    channel_id, guild_id, e
-                );
-            }
-        });
+        let title = self.track_metadata.title.clone();
+        MusicManager::record_failure(self.guild_id, title, failure_reason(playing)).await;
     }
 }
 
@@ -340,7 +316,7 @@ impl songbird::EventHandler for TrackFailureHandler {
 
                 match action {
                     FailureAction::Retry => self.retry(handle).await,
-                    FailureAction::GiveUp => self.give_up(&state.playing),
+                    FailureAction::GiveUp => self.give_up(&state.playing).await,
                 }
             }
         }
@@ -349,7 +325,8 @@ impl songbird::EventHandler for TrackFailureHandler {
     }
 }
 
-/// Says in plain words why a track failed, for the notice in the channel.
+/// Says in plain words why a track failed, for the player message. The error itself
+/// stays in the log.
 ///
 /// Everything in the music queue is downloaded from YouTube, and an HTTP 403 for the
 /// audio stream is YouTube refusing that download. Anything else is not told apart.
@@ -362,18 +339,6 @@ fn failure_reason(playing: &PlayMode) -> &'static str {
         }
         _ => "it failed to load",
     }
-}
-
-/// Builds the notice posted in the channel when a track is given up on.
-///
-/// The title is made safe for Discord: it cannot end the bold early or ping `@everyone`.
-/// The error itself stays in the log.
-fn failure_notice(title: &str, playing: &PlayMode) -> String {
-    serenity::MessageBuilder::new()
-        .push("Couldn't play ")
-        .push_bold_safe(title)
-        .push(format!(": {}. Skipped.", failure_reason(playing)))
-        .build()
 }
 
 /// Names a track in a log line by its title and URL. Free text is quoted and escaped,
@@ -632,45 +597,6 @@ mod tests {
         ] {
             assert_eq!(failure_reason(&playing), "it failed to load", "{playing:?}");
         }
-    }
-
-    #[test]
-    fn test_notice_for_a_refused_download() {
-        assert_eq!(
-            failure_notice(
-                "Cartel - Deadbeat Drag (Official Music Video)",
-                &refused_download()
-            ),
-            "Couldn't play **Cartel - Deadbeat Drag (Official Music Video)**: \
-             YouTube refused the download. Skipped."
-        );
-    }
-
-    /// The notice gives the reason in plain words and never the raw error.
-    #[test]
-    fn test_notice_for_another_failure_does_not_show_the_error() {
-        let notice = failure_notice("Some Song", &PlayMode::Errored(yt_dlp_failure()));
-
-        assert_eq!(
-            notice,
-            "Couldn't play **Some Song**: it failed to load. Skipped."
-        );
-        assert!(!notice.contains("yt-dlp"), "{notice}");
-        assert!(!notice.contains("Sign in"), "{notice}");
-    }
-
-    /// A title is free text from YouTube: it must not end the bold early or ping anyone.
-    #[test]
-    fn test_notice_keeps_the_title_inside_the_bold_and_pings_nobody() {
-        let notice = failure_notice("**LOUD** @everyone", &refused_download());
-
-        assert!(!notice.contains("@everyone"), "{notice}");
-        assert_eq!(notice.matches("**").count(), 2, "{notice}");
-        assert!(notice.starts_with("Couldn't play **"), "{notice}");
-        assert!(
-            notice.ends_with("**: YouTube refused the download. Skipped."),
-            "{notice}"
-        );
     }
 
     #[test]

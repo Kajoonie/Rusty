@@ -262,7 +262,7 @@ Here are the primary commands available, grouped by module:
 -   `/coin price <name>`: Get price information for a specific cryptocurrency.
 
 **Music:**
--   `/play <url_or_search_query>`: Play audio from YouTube/Spotify URL or search term. Queues playlists/albums. The player message lists the current track and the next ten in the queue, each with who requested it ("Autoplay" for songs added by autoplay).
+-   `/play <url_or_search_query>`: Play audio from YouTube/Spotify URL or search term. Queues playlists/albums. The player message lists the current track and the next ten in the queue, each with who requested it ("Autoplay" for songs added by autoplay). A song that fails twice is skipped, and the player message says so for about two minutes.
 -   `/autoplay [true/false]`: Enable or disable automatic playback of related songs when the queue is empty.
 -   `/remove <position>`: Remove a song from the queue by its position number.
 -   `/history [page]`: Show the songs requested in this server, newest first, with who requested each one and when. Ten songs per page, with buttons to move between pages; `page` opens a given page directly. The last 100 songs per server are kept, including across restarts. A song is added as soon as it is queued (by `/play`, the search button or autoplay), so it is listed even if it is later removed or never reached; the tracks of a playlist are listed in queue order, its last track first. Text-to-speech clips are never listed. The reply is visible only to you.
