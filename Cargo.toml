@@ -96,4 +96,4 @@ version = "5.1.0"
 features = ["derive"]
 
 [patch.crates-io]
-songbird = { git = "https://github.com/serenity-rs/songbird", branch = "next" }
+songbird = { git = "https://github.com/Kajoonie/songbird", branch = "fix/finished-track-event-index-0.5" }
