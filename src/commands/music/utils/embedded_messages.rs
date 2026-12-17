@@ -14,7 +14,7 @@ use crate::commands::music::{
 
 use super::{
     button_controls::{ButtonData, RepeatState},
-    music_manager::MusicManager,
+    music_manager::{MusicManager, TrackFailure},
 };
 
 /// The most characters Discord accepts in an embed description.
@@ -24,6 +24,8 @@ const UPCOMING_TRACKS_SHOWN: usize = 10;
 /// Titles longer than this many characters are shortened in the player message, so that
 /// the now-playing line and a full list of upcoming tracks fit in one embed description.
 const PLAYER_TITLE_MAX_CHARS: usize = 100;
+/// The same for a track that could not be played: shorter, to keep its line compact.
+const FAILED_TITLE_MAX_CHARS: usize = 60;
 /// Room kept free for the "... and N more" line under the upcoming tracks.
 const MORE_TRACKS_LINE_MAX_CHARS: usize = 40;
 
@@ -35,6 +37,8 @@ pub struct PlayerMessageData {
     pub show_queue: bool,
     /// The current repeat state.
     pub repeat_state: RepeatState,
+    /// Tracks that could not be played a moment ago, oldest first.
+    pub failures: Vec<TrackFailure>,
 }
 
 /// Generates a simple text-based progress bar string.
@@ -73,19 +77,23 @@ fn parse_metadata(metadata: &TrackMetadata) -> (String, String, String) {
     (title, url, duration_str)
 }
 
+/// Shortens a title to `max_chars` characters, marking the cut with `…`.
+fn shorten_title(title: &str, max_chars: usize) -> String {
+    let mut short: String = title.chars().take(max_chars).collect();
+    if title.chars().count() > max_chars {
+        short.push('…');
+    }
+    short
+}
+
 /// Formats a track as a link for the player message: `[Title](url)`, with long titles
 /// shortened and `#` as the target when the URL is unknown.
 fn format_track_link(metadata: &TrackMetadata) -> String {
-    let mut title: String = metadata
-        .title
-        .chars()
-        .take(PLAYER_TITLE_MAX_CHARS)
-        .collect();
-    if metadata.title.chars().count() > PLAYER_TITLE_MAX_CHARS {
-        title.push('…');
-    }
-
-    format!("[{}]({})", title, metadata.url.as_deref().unwrap_or("#"))
+    format!(
+        "[{}]({})",
+        shorten_title(&metadata.title, PLAYER_TITLE_MAX_CHARS),
+        metadata.url.as_deref().unwrap_or("#")
+    )
 }
 
 /// Formats who requested a track as the end of a player message line: ` · <@id>` when
@@ -125,6 +133,26 @@ fn format_queue_line(position: usize, metadata: &TrackMetadata) -> String {
         duration,
         format_requester_suffix(metadata)
     )
+}
+
+/// Formats the tracks that could not be played, one line each under a blank line, e.g.
+/// `⚠️ Couldn't play **Title**: YouTube refused the download.` Empty without failures.
+///
+/// The titles are made safe for Discord, so they cannot end the bold early.
+fn format_failures(failures: &[TrackFailure]) -> String {
+    if failures.is_empty() {
+        return String::new();
+    }
+
+    let mut section = serenity::MessageBuilder::new();
+    section.push("\n");
+    for failure in failures {
+        section
+            .push("⚠️ Couldn't play ")
+            .push_bold_safe(shorten_title(&failure.title, FAILED_TITLE_MAX_CHARS))
+            .push_line(format!(": {}.", failure.reason));
+    }
+    section.build()
 }
 
 /// Formats the "Upcoming Tracks" section of the player message.
@@ -252,6 +280,10 @@ pub async fn music_player_message(guild_id: GuildId) -> Result<CreateReply, Musi
                     description.push_str("**Queue:** Empty\n");
                 }
 
+                // Say which tracks could not be played. Before the upcoming tracks, which
+                // get the room that is left.
+                description.push_str(&format_failures(&data.failures));
+
                 // Add detailed upcoming tracks if toggled and queue has items.
                 if show_queue && queue.len() > 1 {
                     // Again, > 1 rather than !is_empty() to ignore head of queue
@@ -286,8 +318,12 @@ pub async fn music_player_message(guild_id: GuildId) -> Result<CreateReply, Musi
     }
 
     if no_track {
-        // Set description for when nothing is playing.
-        embed = embed.description("**🔇 Nothing playing or queued.**");
+        // Set description for when nothing is playing. A track that could not be played
+        // may be why.
+        embed = embed.description(format!(
+            "**🔇 Nothing playing or queued.**\n{}",
+            format_failures(&data.failures)
+        ));
     }
 
     // Get the current repeat state.
@@ -501,6 +537,38 @@ mod tests {
         );
     }
 
+    /// Test helper: a track that YouTube refused just now.
+    fn refused(title: &str) -> TrackFailure {
+        TrackFailure {
+            title: title.to_string(),
+            reason: "YouTube refused the download",
+            failed_at: std::time::Instant::now(),
+        }
+    }
+
+    #[test]
+    fn test_format_failures_gives_each_its_own_line() {
+        assert_eq!(format_failures(&[]), "");
+        assert_eq!(
+            format_failures(&[refused("one"), refused("two")]),
+            "\n⚠️ Couldn't play **one**: YouTube refused the download.\n\
+             ⚠️ Couldn't play **two**: YouTube refused the download.\n"
+        );
+    }
+
+    /// A title is free text from YouTube: it must not end the bold early or ping anyone,
+    /// and a long one is cut.
+    #[test]
+    fn test_format_failures_escapes_and_shortens_titles() {
+        let line = format_failures(&[refused("**LOUD** @everyone")]);
+        assert!(!line.contains("@everyone"), "{line}");
+        assert_eq!(line.matches("**").count(), 2, "{line}");
+
+        let line = format_failures(&[refused(&"é".repeat(FAILED_TITLE_MAX_CHARS + 1))]);
+        let expected_title = format!("**{}…**:", "é".repeat(FAILED_TITLE_MAX_CHARS));
+        assert!(line.contains(&expected_title), "{line}");
+    }
+
     #[test]
     fn test_format_upcoming_tracks_lists_every_track_of_a_short_queue() {
         let queue = vec![Arc::new(track("one")), Arc::new(autoplay_track("two"))];
@@ -530,13 +598,18 @@ mod tests {
         assert_eq!(format_upcoming_tracks(&[], EMBED_DESCRIPTION_MAX_CHARS), "");
     }
 
-    /// With the requester on every line, the now-playing line and ten of the longest
-    /// lines a track can produce still fit in one embed description with room to spare.
+    /// With the requester on every line, the now-playing line, three failed tracks and ten
+    /// of the longest lines a track can produce still fit in one embed description with
+    /// room to spare.
     #[test]
     fn test_full_upcoming_list_fits_in_an_embed_description() {
         let now_playing = format_now_playing_line(&worst_case_track());
         // The progress bar and queue summary lines between the two are short; allow 200.
-        let room = EMBED_DESCRIPTION_MAX_CHARS - now_playing.chars().count() - 200;
+        let failures = format_failures(&vec![refused(&worst_case_track().title); 3]);
+        let room = EMBED_DESCRIPTION_MAX_CHARS
+            - now_playing.chars().count()
+            - failures.chars().count()
+            - 200;
 
         let worst_case: Vec<Arc<TrackMetadata>> =
             (0..50).map(|_| Arc::new(worst_case_track())).collect();

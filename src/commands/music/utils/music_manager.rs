@@ -14,7 +14,7 @@ use songbird::tracks::{Queued, Track, TrackHandle, TrackQueue};
 use songbird::{Call, Songbird};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -130,6 +130,22 @@ impl UpdateCycle {
     }
 }
 
+/// How many failed tracks the player message shows at most.
+const FAILURES_SHOWN: usize = 3;
+/// How long a failed track is shown in the player message.
+const FAILURE_SHOWN_FOR: Duration = Duration::from_secs(120);
+
+/// A track that could not be played, as shown in the player message.
+#[derive(Debug, Clone)]
+pub struct TrackFailure {
+    /// The title of the track.
+    pub title: String,
+    /// Why it could not be played, in plain words.
+    pub reason: &'static str,
+    /// When it was given up on.
+    pub failed_at: Instant,
+}
+
 /// Central struct managing the state of music playback across guilds.
 #[derive(Default)]
 pub struct MusicManager {
@@ -145,6 +161,8 @@ pub struct MusicManager {
     update_tasks: HashMap<GuildId, JoinHandle<()>>,
     /// Maps GuildId to the current repeat state (`Disabled` or `Track`).
     repeat_state: HashMap<GuildId, RepeatState>,
+    /// Maps GuildId to its last failed tracks, oldest first, at most [`FAILURES_SHOWN`].
+    failures: HashMap<GuildId, VecDeque<TrackFailure>>,
 }
 
 
@@ -249,7 +267,37 @@ impl MusicManager {
         with_manager_mut(|m| m.repeat_state.insert(guild_id, state)).await;
     }
 
-    /// Removes all stored state (queue, message ID, channel ID, repeat state) for a given guild.
+    /// Remembers a track that could not be played, for the player message to show. It is
+    /// only stored: the next regular redraw picks it up.
+    pub async fn record_failure(guild_id: GuildId, title: String, reason: &'static str) {
+        let failure = TrackFailure {
+            title,
+            reason,
+            failed_at: Instant::now(),
+        };
+        with_manager_mut(|m| {
+            let failures = m.failures.entry(guild_id).or_default();
+            failures.push_back(failure);
+            if failures.len() > FAILURES_SHOWN {
+                failures.pop_front();
+            }
+        })
+        .await;
+    }
+
+    /// The failures of a guild that are still recent enough at `now` to be shown.
+    fn recent_failures(&self, guild_id: &GuildId, now: Instant) -> Vec<TrackFailure> {
+        self.failures
+            .get(guild_id)
+            .into_iter()
+            .flatten()
+            .filter(|failure| now.duration_since(failure.failed_at) < FAILURE_SHOWN_FOR)
+            .cloned()
+            .collect()
+    }
+
+    /// Removes all stored state (queue, message ID, channel ID, repeat state, failures) for a
+    /// given guild.
     /// Typically called when the bot leaves a voice channel or stops playback.
     pub async fn drop_all(guild_id: &GuildId) {
         with_manager_mut(|m| {
@@ -257,6 +305,7 @@ impl MusicManager {
             m.message_ids.remove(guild_id);
             m.channel_ids.remove(guild_id);
             m.repeat_state.remove(guild_id);
+            m.failures.remove(guild_id);
         })
         .await;
         // Also forget the count of messages below the player message and its cooldown.
@@ -298,8 +347,8 @@ impl MusicManager {
 
     /// Fetches the necessary data required to build the player message embed.
     pub async fn get_player_message_data(guild_id: &GuildId) -> PlayerMessageData {
-        // Access the manager to get queue, show_queue, and repeat_state.
-        let (queue, show_queue, repeat_state) = with_manager(|m| {
+        // Access the manager to get queue, show_queue, repeat_state and failures.
+        let (queue, show_queue, repeat_state, failures) = with_manager(|m| {
             (
                 m.queues.get(guild_id).cloned(),
                 m.show_queue.get(guild_id).copied().unwrap_or(true),
@@ -307,6 +356,7 @@ impl MusicManager {
                     .get(guild_id)
                     .copied()
                     .unwrap_or(RepeatState::Disabled),
+                m.recent_failures(guild_id, Instant::now()),
             )
         })
         .await;
@@ -316,6 +366,7 @@ impl MusicManager {
             queue,
             show_queue,
             repeat_state,
+            failures,
         }
     }
 
@@ -1180,6 +1231,55 @@ mod tests {
 
         assert_eq!(placement, RetryPlacement::Dropped);
         assert_eq!(queued_titles(&call), ["failed", "second"]);
+    }
+
+    /// Test helper: the description of the guild's player message.
+    async fn player_description(guild_id: GuildId) -> String {
+        let reply = embedded_messages::music_player_message(guild_id)
+            .await
+            .expect("the guild has a queue");
+        let embed = serde_json::to_value(&reply.embeds[0]).expect("serializable");
+        embed["description"].as_str().expect("is set").to_string()
+    }
+
+    /// The last track failed: the idle message says so, until the session ends.
+    #[tokio::test]
+    async fn test_idle_player_shows_the_last_failures_until_dropped() {
+        let guild_id = GuildId::new(101);
+        MusicManager::store_queue(guild_id, TrackQueue::default()).await;
+        for title in ["first", "second", "third", "fourth"] {
+            MusicManager::record_failure(guild_id, title.to_string(), "it failed to load").await;
+        }
+
+        assert_eq!(
+            player_description(guild_id).await,
+            "**🔇 Nothing playing or queued.**\n\n\
+             ⚠️ Couldn't play **second**: it failed to load.\n\
+             ⚠️ Couldn't play **third**: it failed to load.\n\
+             ⚠️ Couldn't play **fourth**: it failed to load.\n"
+        );
+
+        MusicManager::drop_all(&guild_id).await;
+        let data = MusicManager::get_player_message_data(&guild_id).await;
+        assert!(data.failures.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_failure_is_shown_for_two_minutes() {
+        let guild_id = GuildId::new(103);
+        MusicManager::record_failure(guild_id, "abc".to_string(), "it failed to load").await;
+
+        let shown_after = async |secs| {
+            with_manager(|m| {
+                let now = m.failures[&guild_id][0].failed_at + Duration::from_secs(secs);
+                m.recent_failures(&guild_id, now).len()
+            })
+            .await
+        };
+        assert_eq!(shown_after(0).await, 1);
+        assert_eq!(shown_after(119).await, 1);
+        assert_eq!(shown_after(120).await, 0);
+        MusicManager::drop_all(&guild_id).await;
     }
 
     #[test]
