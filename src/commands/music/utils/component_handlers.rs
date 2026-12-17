@@ -98,6 +98,19 @@ async fn handle_music_eject(
     interaction: &mut ComponentInteraction,
     guild_id: GuildId,
 ) -> ButtonInteractionResult {
+    leave_and_clean_up(ctx, guild_id, Some(interaction)).await;
+
+    Ok(())
+}
+
+/// Stops playback, clears the queue, leaves the voice channel, and deletes the player message.
+///
+/// `interaction` is the button press that asked for it, `None` if the bot leaves by itself.
+pub(super) async fn leave_and_clean_up(
+    ctx: &Context,
+    guild_id: GuildId,
+    interaction: Option<&ComponentInteraction>,
+) {
     // Clone HTTP client for potential direct message deletion.
     let http = ctx.http.clone(); // Get http client reference
 
@@ -108,7 +121,7 @@ async fn handle_music_eject(
 
     // Attempt to leave the voice channel.
     if let Err(e) = MusicManager::leave_channel(ctx, guild_id).await {
-        warn!("Failed to leave voice channel via button stop: {}", e);
+        warn!("Failed to leave voice channel: {}", e);
         // Don't return error, proceed to delete message if possible
     }
 
@@ -118,7 +131,7 @@ async fn handle_music_eject(
         MusicManager::get_message_id(guild_id).await,
     ) {
         // Check if the interaction message is the one we want to delete
-        if interaction.message.id == message_id {
+        if let Some(interaction) = interaction.filter(|i| i.message.id == message_id) {
             // Try deleting via the interaction response first.
             if let Err(e) = interaction.delete_response(&ctx.http).await {
                 warn!(
@@ -142,7 +155,8 @@ async fn handle_music_eject(
                 );
             }
         }
-    } else {
+    } else if interaction.is_some() {
+        // Without a button press there may be no player message: text-to-speech has none.
         warn!(
             "Could not find channel/message ID to delete for guild {}",
             guild_id
@@ -151,8 +165,6 @@ async fn handle_music_eject(
 
     // Clean up any remaining guild-specific data in the MusicManager.
     MusicManager::drop_all(&guild_id).await;
-
-    Ok(())
 }
 
 /// Handles the next track (skip) button interaction.
