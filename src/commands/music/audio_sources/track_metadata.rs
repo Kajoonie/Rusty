@@ -1,8 +1,6 @@
 //! Defines the `TrackMetadata` struct, a unified representation of track information
 //! from various audio sources, and provides conversion logic.
 
-use crate::commands::music::audio_sources::spotify::SpotifyApi;
-use crate::commands::music::audio_sources::youtube::YoutubeApi;
 use crate::commands::music::utils::music_manager::MusicError;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
@@ -10,10 +8,7 @@ use serenity::all::{User, UserId};
 use std::process::Output;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
-use tracing::info;
 use url::Url;
-
-use super::spotify::SpotifyTrack;
 
 /// Lazily initialized, thread-safe cache for storing fetched `TrackMetadata`.
 /// Uses the track's URL as the key. `DashMap` allows concurrent reads/writes.
@@ -74,27 +69,6 @@ impl Default for TrackMetadata {
 }
 
 impl TrackMetadata {
-    /// Creates `TrackMetadata` from YouTube (`yt-dlp`) output, adding the requester.
-    pub fn from_youtube(
-        output: Output,
-        requester: &Requester,
-    ) -> Result<TrackMetadata, MusicError> {
-        let mut metadata = Self::try_from(output)?;
-        metadata.set_requester(requester);
-        Ok(metadata)
-    }
-
-    /// Creates `TrackMetadata` from Spotify track info, adding the requester.
-    /// This involves searching YouTube for the corresponding track.
-    pub fn from_spotify(
-        spotify_track: SpotifyTrack,
-        requester: &Requester,
-    ) -> Result<TrackMetadata, MusicError> {
-        let mut metadata = Self::try_from(spotify_track)?;
-        metadata.set_requester(requester);
-        Ok(metadata)
-    }
-
     /// Records who requested the track: their name and their Discord ID.
     pub fn set_requester(&mut self, requester: &Requester) {
         self.requested_by = Some(requester.name.clone());
@@ -153,22 +127,6 @@ impl TryFrom<Output> for TrackMetadata {
     }
 }
 
-/// Converts Spotify track information into `TrackMetadata` by searching YouTube.
-///
-/// This conversion is lossy as it relies on finding a matching track on YouTube.
-/// It constructs a search query from the Spotify track name and artists.
-impl TryFrom<SpotifyTrack> for TrackMetadata {
-    type Error = MusicError;
-
-    fn try_from(value: SpotifyTrack) -> Result<Self, Self::Error> {
-        // Generate a YouTube search query from the Spotify track details.
-        let search_query = SpotifyApi::get_youtube_search_query(&value);
-        info!("Searching YouTube for Spotify track: {}", search_query);
-        // Perform the YouTube search and return the resulting metadata (or error).
-        YoutubeApi::from_search(&search_query)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,11 +155,18 @@ mod tests {
         }
     }
 
+    /// Test helper: the metadata of a looked-up video, as handed to the one who asked.
+    fn looked_up(url: &str, requester: &Requester) -> TrackMetadata {
+        let mut metadata =
+            TrackMetadata::try_from(ytdlp_output(url)).expect("metadata should parse");
+        metadata.set_requester(requester);
+        metadata
+    }
+
     #[test]
-    fn test_from_youtube_sets_requester_name_and_id() {
+    fn test_looked_up_track_has_requester_name_and_id() {
         let url = "https://www.youtube.com/watch?v=requester01";
-        let metadata = TrackMetadata::from_youtube(ytdlp_output(url), &requester(42, "alice"))
-            .expect("metadata should parse");
+        let metadata = looked_up(url, &requester(42, "alice"));
 
         assert_eq!(metadata.title, "Test Song");
         assert_eq!(metadata.url.as_deref(), Some(url));
@@ -216,8 +181,8 @@ mod tests {
     fn test_requester_is_not_cached_with_the_metadata() {
         let url = "https://www.youtube.com/watch?v=requester02";
 
-        let first = TrackMetadata::from_youtube(ytdlp_output(url), &requester(1, "alice")).unwrap();
-        let second = TrackMetadata::from_youtube(ytdlp_output(url), &requester(2, "bob")).unwrap();
+        let first = looked_up(url, &requester(1, "alice"));
+        let second = looked_up(url, &requester(2, "bob"));
 
         assert_eq!(first.requested_by_id, Some(UserId::new(1)));
         assert_eq!(second.requested_by.as_deref(), Some("bob"));

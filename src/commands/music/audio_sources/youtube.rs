@@ -15,12 +15,16 @@ use regex::Regex;
 use serenity::async_trait;
 use tracing::info;
 
-#[cfg(feature = "music")]
-use std::process::Command;
+use std::process::{Output, Stdio};
 use std::sync::LazyLock;
+use std::time::Duration;
+use tokio::process::Command;
 use url::Url;
 
-use super::{AudioApi, AudioSourceResult, Requester, TrackMetadata};
+use super::{AudioApi, AudioSourceResult, PendingTrack, TrackMetadata};
+
+/// How long one `yt-dlp` metadata lookup may take. A lookup normally takes a few seconds.
+const YTDLP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Regex to match and capture YouTube video URLs (various formats).
 static YOUTUBE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
@@ -40,36 +44,12 @@ impl AudioApi for YoutubeApi {
         YoutubeApi::is_youtube_url(url)
     }
 
-    /// Implementation of `get_metadata` for the `AudioApi` trait.
+    /// Implementation of `get_tracks` for the `AudioApi` trait.
     ///
-    /// Fetches metadata for a single YouTube video URL using `yt-dlp`.
-    /// Note: This implementation currently ignores playlists specified in the URL
-    /// due to the `--no-playlist` flag passed to `yt-dlp`.
-    async fn get_metadata(
-        &self,
-        url: &str,
-        requester: &Requester,
-    ) -> Result<Vec<TrackMetadata>, MusicError> {
-        info!("Creating YouTube audio source for URL: {}", url);
-
-        // Execute yt-dlp to get metadata as JSON for the given URL.
-        let metadata_output = Command::new("yt-dlp")
-            .args([
-                "-j",            // Output as JSON
-                "--no-playlist", // Don't process playlists
-                "--",
-                url,
-            ])
-            .output()
-            .map_err(|e| {
-                MusicError::AudioSourceError(format!("Failed to get video metadata: {}", e))
-            })?;
-
-        // Convert the yt-dlp output (JSON) into TrackMetadata.
-        let metadata = TrackMetadata::from_youtube(metadata_output, requester)?;
-
-        // Return the metadata wrapped in a Vec (as required by the trait).
-        Ok(vec![metadata])
+    /// A YouTube URL is one track: playlists specified in the URL are ignored (see
+    /// [`YoutubeApi::from_url`]).
+    async fn get_tracks(&self, url: &str) -> Result<Vec<PendingTrack>, MusicError> {
+        Ok(vec![PendingTrack::Url(url.to_string())])
     }
 }
 
@@ -95,28 +75,58 @@ impl YoutubeApi {
         }
     }
 
+    /// Fetches metadata for a single YouTube video URL using `yt-dlp`.
+    /// Note: This currently ignores playlists specified in the URL
+    /// due to the `--no-playlist` flag passed to `yt-dlp`.
+    pub async fn from_url(url: &str) -> Result<TrackMetadata, MusicError> {
+        info!("Creating YouTube audio source for URL: {}", url);
+
+        // Convert the yt-dlp output (JSON) into TrackMetadata.
+        TrackMetadata::try_from(Self::ytdlp_metadata(url).await?)
+    }
+
     /// Fetches metadata for the first YouTube search result for a given search term.
     /// Uses `yt-dlp` with the `ytsearch:` prefix.
-    pub fn from_search(search_term: &str) -> Result<TrackMetadata, MusicError> {
+    pub async fn from_search(search_term: &str) -> Result<TrackMetadata, MusicError> {
         info!("Creating audio source from search term: {}", search_term);
         // Format the search term for yt-dlp.
         let search_param = format!("ytsearch:{}", search_term);
 
-        // Execute yt-dlp to get metadata for the first search result.
-        let metadata_output = Command::new("yt-dlp")
-            .args([
-                "-j",            // Output as JSON
-                "--no-playlist", // Don't process playlists
-                "--",
-                &search_param,
-            ])
-            .output()
-            .map_err(|e| {
-                MusicError::AudioSourceError(format!("Failed to get video metadata: {}", e))
-            })?;
+        // Convert the yt-dlp output for the first search result to TrackMetadata.
+        TrackMetadata::try_from(Self::ytdlp_metadata(&search_param).await?)
+    }
 
-        // Convert the yt-dlp output to TrackMetadata.
-        TrackMetadata::try_from(metadata_output)
+    /// Runs `yt-dlp` to get the metadata of `target` (a URL or a `ytsearch:` term) as JSON.
+    async fn ytdlp_metadata(target: &str) -> Result<Output, MusicError> {
+        let mut yt_dlp = Command::new("yt-dlp");
+        yt_dlp.args([
+            "-j",            // Output as JSON
+            "--no-playlist", // Don't process playlists
+            "--",
+            target,
+        ]);
+
+        Self::output_of(yt_dlp, YTDLP_TIMEOUT).await
+    }
+
+    /// Runs `command` and waits for its output for at most `limit`.
+    ///
+    /// The command is run through Tokio and awaited. `yt-dlp` takes seconds, and waiting
+    /// for it on a runtime thread would keep everything else on that thread from
+    /// running, the gateway heartbeat included. The process is killed if it takes
+    /// longer than `limit`, or if the caller stops waiting for it.
+    async fn output_of(mut command: Command, limit: Duration) -> Result<Output, MusicError> {
+        let output = command.stdin(Stdio::null()).kill_on_drop(true).output();
+
+        match tokio::time::timeout(limit, output).await {
+            Ok(output) => output.map_err(|e| {
+                MusicError::AudioSourceError(format!("Failed to get video metadata: {}", e))
+            }),
+            Err(_) => Err(MusicError::AudioSourceError(format!(
+                "Failed to get video metadata: the lookup took longer than {} seconds",
+                limit.as_secs()
+            ))),
+        }
     }
 
     /// Extracts the video ID from various YouTube URL formats using regex.
@@ -209,5 +219,76 @@ mod tests {
         assert!(!YoutubeApi::is_youtube_url("not a url"));
         assert!(!YoutubeApi::is_youtube_url(""));
         assert!(!YoutubeApi::is_youtube_url("file:///C:/path/to/file.mp4"));
+    }
+
+    /// Tests that run a shell command in place of `yt-dlp`, exercising the real process
+    /// handling without it.
+    #[cfg(unix)]
+    mod fake_ytdlp {
+        use super::*;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        /// A stand-in for `yt-dlp` that runs `script`.
+        fn sh(script: &str) -> Command {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]);
+            command
+        }
+
+        /// The runtime of this test has a single thread, like the bot on a single core:
+        /// a lookup that blocked it would keep every other task from running, as it kept
+        /// the gateway heartbeat from running. So another task has to get its turns
+        /// while the lookup waits for its process.
+        #[tokio::test]
+        async fn test_waiting_for_a_lookup_leaves_the_runtime_free() {
+            let turns = Arc::new(AtomicUsize::new(0));
+            let other_task = tokio::spawn({
+                let turns = turns.clone();
+                async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        turns.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            });
+
+            let output =
+                YoutubeApi::output_of(sh("sleep 0.5; echo found"), Duration::from_secs(30))
+                    .await
+                    .expect("the command runs");
+            other_task.abort();
+
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "found");
+            // About 50 turns fit in the half second; a blocked runtime gives none.
+            assert!(
+                turns.load(Ordering::SeqCst) >= 5,
+                "the other task only got {} turns",
+                turns.load(Ordering::SeqCst)
+            );
+        }
+
+        #[tokio::test]
+        async fn test_lookup_that_takes_too_long_is_given_up_on() {
+            let started = Instant::now();
+
+            let result =
+                YoutubeApi::output_of(sh("exec sleep 30"), Duration::from_millis(200)).await;
+
+            let error = result.expect_err("the lookup is given up on").to_string();
+            assert!(error.contains("took longer than"), "{error}");
+            assert!(started.elapsed() < Duration::from_secs(10));
+        }
+
+        #[tokio::test]
+        async fn test_lookup_that_cannot_be_started_is_an_error() {
+            let missing = Command::new("/nonexistent/yt-dlp");
+
+            let result = YoutubeApi::output_of(missing, Duration::from_secs(30)).await;
+
+            let error = result.expect_err("there is nothing to run").to_string();
+            assert!(error.contains("Failed to get video metadata"), "{error}");
+        }
     }
 }

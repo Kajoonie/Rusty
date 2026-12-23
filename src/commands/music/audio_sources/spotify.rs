@@ -16,7 +16,7 @@ use tracing::info;
 use crate::HTTP_CLIENT;
 use crate::commands::music::utils::music_manager::MusicError;
 
-use super::{AudioApi, Requester, TrackMetadata};
+use super::{AudioApi, PendingTrack};
 
 /// Result type specific to Spotify API operations.
 pub type SpotifyResult<T> = Result<T, MusicError>;
@@ -453,6 +453,21 @@ impl SpotifyApi {
         let artists_str = track.artists.join(", ");
         format!("{} by {} audio", track.name, artists_str)
     }
+
+    /// Turns a Spotify track into the YouTube search that finds it, known by the
+    /// track's name and artists until then.
+    fn pending_track(track: &SpotifyTrack) -> PendingTrack {
+        let name = if track.artists.is_empty() {
+            track.name.clone()
+        } else {
+            format!("{} by {}", track.name, track.artists.join(", "))
+        };
+
+        PendingTrack::Search {
+            query: Self::get_youtube_search_query(track),
+            name,
+        }
+    }
 }
 
 #[async_trait]
@@ -463,27 +478,18 @@ impl AudioApi for SpotifyApi {
         SpotifyApi::is_spotify_url(url)
     }
 
-    /// Implementation of `get_metadata` for the `AudioApi` trait.
+    /// Implementation of `get_tracks` for the `AudioApi` trait.
     ///
-    /// Determines if the URL is a track, playlist, or album, fetches the corresponding
-    /// data using Spotify API methods, and converts the results into `TrackMetadata`.
-    /// For tracks/playlists/albums, it generates YouTube search queries.
-    async fn get_metadata(
-        &self,
-        url: &str,
-        requester: &Requester,
-    ) -> Result<Vec<TrackMetadata>, MusicError> {
+    /// Determines if the URL is a track, playlist, or album and fetches its track list
+    /// from the Spotify API. Nothing is looked up on YouTube here: each track comes back
+    /// as the YouTube search that will find it.
+    async fn get_tracks(&self, url: &str) -> Result<Vec<PendingTrack>, MusicError> {
         info!("Creating audio source from Spotify URL: {}", url);
 
         // Check if it's a single track URL.
-        if let Some(track_id) = SpotifyApi::extract_track_id(url) {
+        let tracks = if let Some(track_id) = SpotifyApi::extract_track_id(url) {
             // Fetch single track data.
-            let track = SpotifyApi::get_track(&track_id).await?;
-            // Attempt to convert Spotify track data to unified TrackMetadata.
-            match TrackMetadata::from_spotify(track, requester) {
-                Ok(metadata) => return Ok(vec![metadata]),
-                Err(e) => return Err(e),
-            }
+            vec![SpotifyApi::get_track(&track_id).await?]
         // Check if it's a playlist URL.
         } else if let Some(playlist_id) = SpotifyApi::extract_playlist_id(url) {
             // Fetch all tracks from the playlist.
@@ -494,14 +500,7 @@ impl AudioApi for SpotifyApi {
                     "Spotify playlist is empty".to_string(),
                 ));
             }
-
-            // Convert each Spotify track in the playlist to TrackMetadata.
-            let metadata = tracks
-                .into_iter()
-                .map(|track| TrackMetadata::from_spotify(track, requester).unwrap_or_default())
-                .collect();
-
-            return Ok(metadata);
+            tracks
         // Check if it's an album URL.
         } else if let Some(album_id) = SpotifyApi::extract_album_id(url) {
             // Fetch all tracks from the album.
@@ -512,20 +511,15 @@ impl AudioApi for SpotifyApi {
                     "Spotify album is empty".to_string(),
                 ));
             }
+            tracks
+        } else {
+            // If the URL doesn't match any known Spotify pattern.
+            return Err(MusicError::AudioSourceError(
+                "Invalid Spotify URL".to_string(),
+            ));
+        };
 
-            // Convert each Spotify track in the album to TrackMetadata.
-            let metadata = tracks
-                .into_iter()
-                .map(|track| TrackMetadata::from_spotify(track, requester).unwrap_or_default())
-                .collect();
-
-            return Ok(metadata);
-        }
-
-        // If the URL doesn't match any known Spotify pattern.
-        Err(MusicError::AudioSourceError(
-            "Invalid Spotify URL".to_string(),
-        ))
+        Ok(tracks.iter().map(SpotifyApi::pending_track).collect())
     }
 }
 
@@ -570,6 +564,34 @@ mod tests {
             SpotifyApi::extract_album_id("spotify/album/4aawyAB9vmqN3uQ7FjRGTy"),
             Some("4aawyAB9vmqN3uQ7FjRGTy".to_string())
         );
+    }
+
+    /// A Spotify track is found on YouTube by a search, and named without the search's
+    /// "audio" until it is.
+    #[test]
+    fn test_pending_track_searches_for_name_and_artists() {
+        let track = SpotifyTrack {
+            name: "Song".to_string(),
+            artists: vec!["First".to_string(), "Second".to_string()],
+        };
+
+        assert_eq!(
+            SpotifyApi::pending_track(&track),
+            PendingTrack::Search {
+                query: "Song by First, Second audio".to_string(),
+                name: "Song by First, Second".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_pending_track_without_artists_is_known_by_its_name() {
+        let track = SpotifyTrack {
+            name: "Song".to_string(),
+            artists: Vec::new(),
+        };
+
+        assert_eq!(SpotifyApi::pending_track(&track).name(), "Song");
     }
 
     #[test]

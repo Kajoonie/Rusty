@@ -131,7 +131,7 @@ pub fn voice_state_changed(ctx: &Context, guild_id: GuildId) {
 async fn leave_if_still_alone(ctx: &Context, guild_id: GuildId, id: u64) {
     let call = MusicManager::get_call(ctx, guild_id).await;
     if let Ok(call) = &call {
-        // The call is locked while a long playlist is queued, and leaving has to wait for
+        // The call can be locked (a track is being queued), and leaving has to wait for
         // that. Wait before looking, as someone may come back in the meantime.
         drop(call.lock().await);
     }

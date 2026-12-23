@@ -91,8 +91,8 @@ impl SongEndNotifier {
                         &mut call,
                         self.guild_id,
                         vec![metadata.clone()],
-                    )
-                    .await;
+                        chrono::Utc::now().timestamp(),
+                    );
                     info!(
                         "Added related song '{}' to queue for guild {}",
                         metadata.title, self.guild_id
@@ -204,11 +204,11 @@ impl TrackFailureHandler {
     /// track. Normally the voice call is free and the retry is put in place right here:
     /// the queue then finds the retry where the failed track was and has nothing to do.
     ///
-    /// The call can be locked for a long time (tracks are being added to the queue,
-    /// one `yt-dlp` lookup each), and Songbird's queue cannot move on while this
-    /// handler waits. So after [`CALL_LOCK_WAIT`] the handler returns and the retry is
-    /// queued from a task of its own once the call is free. The queue has then moved
-    /// on, and the retry plays after the track that is current by then.
+    /// Nothing in the bot holds the call for long, but the handler does not rely on
+    /// that: Songbird's queue cannot move on while this handler waits. So after
+    /// [`CALL_LOCK_WAIT`] the handler returns and the retry is queued from a task of
+    /// its own once the call is free. The queue has then moved on, and the retry plays
+    /// after the track that is current by then.
     async fn retry(&self, failed: &TrackHandle) {
         let call = match songbird::get(&self.ctx).await {
             Some(songbird) => songbird.get(self.guild_id).map(|call| (songbird, call)),

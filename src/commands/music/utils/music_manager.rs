@@ -13,7 +13,8 @@ use songbird::input::YoutubeDl;
 use songbird::tracks::{Queued, Track, TrackHandle, TrackQueue};
 use songbird::{Call, Songbird};
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -21,8 +22,7 @@ use tokio::task::JoinHandle;
 
 use crate::Error;
 use crate::commands::music::audio_sources::track_metadata::{Requester, TrackMetadata};
-use crate::commands::music::audio_sources::youtube::YoutubeApi;
-use crate::commands::music::audio_sources::{AUDIO_APIS, AudioSource};
+use crate::commands::music::audio_sources::{AUDIO_APIS, AudioSource, PendingTrack};
 use crate::utils::database::{self, SongHistoryEntry};
 
 use super::button_controls::RepeatState;
@@ -91,6 +91,16 @@ pub enum RetryPlacement {
     Dropped,
 }
 
+/// What a `/play` request has put into the queue or on its way there.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Requested {
+    /// One track, which is in the queue.
+    Track(TrackMetadata),
+    /// A playlist or album of this many tracks. They are looked up one at a time, and
+    /// each joins the queue once it is found.
+    Playlist(usize),
+}
+
 /// What the player update task does in one cycle.
 ///
 /// Decided before the player message is redrawn, not after: a track can end while
@@ -98,10 +108,11 @@ pub enum RetryPlacement {
 /// queue empty would stop with that track still shown as playing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UpdateCycle {
-    /// Tracks are queued: redraw the message and run again after the pause.
+    /// Tracks are queued, or are still being looked up for the queue: redraw the
+    /// message and run again after the pause.
     Continue,
-    /// The queue is empty: redraw the message once more, which shows that nothing is
-    /// playing, and stop.
+    /// The queue is empty and nothing is on its way to it: redraw the message once
+    /// more, which shows that nothing is playing, and stop.
     LastRedraw,
     /// The bot has left the voice channel, and its player message is deleted with
     /// that: stop without a redraw, which could at most post the message anew.
@@ -109,13 +120,17 @@ enum UpdateCycle {
 }
 
 impl UpdateCycle {
-    /// Decides the cycle from whether the queue of the guild's voice call is empty.
-    /// `None` when the guild has no voice call.
-    fn decide(queue_is_empty: Option<bool>) -> Self {
+    /// Decides the cycle from whether the queue of the guild's voice call is empty
+    /// (`None` when the guild has no voice call) and whether tracks of a playlist are
+    /// still being looked up for it.
+    ///
+    /// The queue can run empty while a playlist is looked up (its first tracks are
+    /// skipped, or not found): the task then keeps running, as more tracks follow.
+    fn decide(queue_is_empty: Option<bool>, loading: bool) -> Self {
         match queue_is_empty {
-            Some(false) => Self::Continue,
-            Some(true) => Self::LastRedraw,
             None => Self::Stop,
+            Some(true) if !loading => Self::LastRedraw,
+            Some(_) => Self::Continue,
         }
     }
 
@@ -135,6 +150,10 @@ const FAILURES_SHOWN: usize = 3;
 /// How long a failed track is shown in the player message.
 const FAILURE_SHOWN_FOR: Duration = Duration::from_secs(120);
 
+/// Why a track is left out when its lookup on YouTube fails, as shown in the player
+/// message.
+const LOOKUP_FAILED: &str = "it couldn't be found on YouTube";
+
 /// A track that could not be played, as shown in the player message.
 #[derive(Debug, Clone)]
 pub struct TrackFailure {
@@ -144,6 +163,88 @@ pub struct TrackFailure {
     pub reason: &'static str,
     /// When it was given up on.
     pub failed_at: Instant,
+}
+
+/// A playlist whose tracks are still being looked up and queued, one at a time, by a
+/// task of its own.
+///
+/// That task owns it. The manager only keeps a weak reference, so a playlist counts as
+/// being looked up exactly as long as its task lives, however the task ends.
+#[derive(Debug)]
+pub struct PlaylistLoad {
+    /// How many of its tracks have not been looked up yet.
+    remaining: AtomicUsize,
+    /// Set when the queue it goes into is cleared: none of its tracks may be queued
+    /// from then on.
+    cancelled: AtomicBool,
+}
+
+impl PlaylistLoad {
+    /// Whether the queue was cleared since the playlist was requested.
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+/// How the tracks of a playlist are looked up and where the ones that are found go.
+/// The tests have their own, which needs neither `yt-dlp` nor Discord.
+trait PlaylistTarget {
+    /// Looks a track up on YouTube.
+    async fn look_up(&self, track: &PendingTrack) -> Result<TrackMetadata, MusicError>;
+
+    /// Adds a track that was found to the end of the queue. `false` if the queue does
+    /// not take the playlist's tracks any more: the track was not added.
+    async fn queue(&mut self, metadata: TrackMetadata) -> bool;
+}
+
+/// The real [`PlaylistTarget`]: lookups with `yt-dlp`, and the music queue of a guild's
+/// voice call.
+struct CallQueue {
+    /// The Serenity context, handed on to the tracks that are queued.
+    ctx: Context,
+    /// The Songbird instance, which knows the guild's current voice call.
+    songbird: Arc<Songbird>,
+    /// The voice call the playlist was requested for.
+    call: Arc<SerenityMutex<Call>>,
+    /// The ID of the guild.
+    guild_id: GuildId,
+    /// The playlist that is looked up.
+    load: Arc<PlaylistLoad>,
+    /// Who requested the playlist.
+    requester: Requester,
+    /// When the playlist was requested, for the song history.
+    requested_at: i64,
+}
+
+impl PlaylistTarget for CallQueue {
+    async fn look_up(&self, track: &PendingTrack) -> Result<TrackMetadata, MusicError> {
+        track.look_up(&self.requester).await
+    }
+
+    async fn queue(&mut self, metadata: TrackMetadata) -> bool {
+        let mut call = self.call.lock().await;
+
+        // Looked at with the call locked: whoever clears the queue cancels the playlist
+        // first and then waits for the call, so a track is either queued before the
+        // clearing or not at all. The bot may also have left the voice channel since,
+        // which leaves this call behind.
+        let wanted = !self.load.is_cancelled()
+            && self
+                .songbird
+                .get(self.guild_id)
+                .is_some_and(|current| Arc::ptr_eq(&current, &self.call));
+        if wanted {
+            MusicManager::add_to_queue(
+                &self.ctx,
+                &mut call,
+                self.guild_id,
+                vec![metadata],
+                self.requested_at,
+            );
+        }
+
+        wanted
+    }
 }
 
 /// Central struct managing the state of music playback across guilds.
@@ -163,6 +264,8 @@ pub struct MusicManager {
     repeat_state: HashMap<GuildId, RepeatState>,
     /// Maps GuildId to its last failed tracks, oldest first, at most [`FAILURES_SHOWN`].
     failures: HashMap<GuildId, VecDeque<TrackFailure>>,
+    /// Maps GuildId to the playlists whose tracks are still being looked up.
+    loads: HashMap<GuildId, Vec<Weak<PlaylistLoad>>>,
 }
 
 
@@ -296,8 +399,53 @@ impl MusicManager {
             .collect()
     }
 
-    /// Removes all stored state (queue, message ID, channel ID, repeat state, failures) for a
-    /// given guild.
+    /// Registers a playlist of the guild of which `remaining` tracks are still to be
+    /// looked up. The playlist is forgotten when the returned value is dropped.
+    async fn begin_load(guild_id: GuildId, remaining: usize) -> Arc<PlaylistLoad> {
+        let load = Arc::new(PlaylistLoad {
+            remaining: AtomicUsize::new(remaining),
+            cancelled: AtomicBool::new(false),
+        });
+        with_manager_mut(|m| {
+            let loads = m.loads.entry(guild_id).or_default();
+            // The playlists that are done are only cleared away here.
+            loads.retain(|load| load.strong_count() > 0);
+            loads.push(Arc::downgrade(&load));
+        })
+        .await;
+
+        load
+    }
+
+    /// Stops the playlists of the guild that are still being looked up: none of their
+    /// remaining tracks is queued. For when the guild's queue is cleared.
+    ///
+    /// A lookup that is running is not interrupted, but its track is dropped.
+    pub async fn cancel_loads(guild_id: &GuildId) {
+        with_manager_mut(|m| m.cancel_loads_of(guild_id)).await;
+    }
+
+    /// Marks the guild's playlists as cancelled and forgets them.
+    fn cancel_loads_of(&mut self, guild_id: &GuildId) {
+        let loads = self.loads.remove(guild_id).unwrap_or_default();
+        for load in loads.iter().filter_map(Weak::upgrade) {
+            load.cancelled.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// How many tracks of the guild's playlists are still to be looked up.
+    fn pending_lookups(&self, guild_id: &GuildId) -> usize {
+        self.loads
+            .get(guild_id)
+            .into_iter()
+            .flatten()
+            .filter_map(Weak::upgrade)
+            .map(|load| load.remaining.load(Ordering::SeqCst))
+            .sum()
+    }
+
+    /// Removes all stored state (queue, message ID, channel ID, repeat state, failures,
+    /// playlists being looked up) for a given guild.
     /// Typically called when the bot leaves a voice channel or stops playback.
     pub async fn drop_all(guild_id: &GuildId) {
         with_manager_mut(|m| {
@@ -306,6 +454,7 @@ impl MusicManager {
             m.channel_ids.remove(guild_id);
             m.repeat_state.remove(guild_id);
             m.failures.remove(guild_id);
+            m.cancel_loads_of(guild_id);
         })
         .await;
         // Also forget the count of messages below the player message and its cooldown.
@@ -347,8 +496,9 @@ impl MusicManager {
 
     /// Fetches the necessary data required to build the player message embed.
     pub async fn get_player_message_data(guild_id: &GuildId) -> PlayerMessageData {
-        // Access the manager to get queue, show_queue, repeat_state and failures.
-        let (queue, show_queue, repeat_state, failures) = with_manager(|m| {
+        // Access the manager to get queue, show_queue, repeat_state, failures and the
+        // number of tracks still being looked up.
+        let (queue, show_queue, repeat_state, failures, pending_lookups) = with_manager(|m| {
             (
                 m.queues.get(guild_id).cloned(),
                 m.show_queue.get(guild_id).copied().unwrap_or(true),
@@ -357,6 +507,7 @@ impl MusicManager {
                     .copied()
                     .unwrap_or(RepeatState::Disabled),
                 m.recent_failures(guild_id, Instant::now()),
+                m.pending_lookups(guild_id),
             )
         })
         .await;
@@ -367,6 +518,7 @@ impl MusicManager {
             show_queue,
             repeat_state,
             failures,
+            pending_lookups,
         }
     }
 
@@ -473,8 +625,9 @@ impl MusicManager {
     /// Spawns and manages a background task that periodically updates the player message.
     /// Stops any existing update task for the guild before starting a new one.
     /// The task runs every 5 seconds and stops automatically if the queue becomes empty
-    /// or the bot leaves the voice channel. Before it stops for an empty queue it redraws
-    /// the message once more, so that the message shows nothing is playing.
+    /// (and no playlist is still being looked up for it) or the bot leaves the voice
+    /// channel. Before it stops for an empty queue it redraws the message once more, so
+    /// that the message shows nothing is playing.
     async fn start_update_task(
         ctx: &Context,
         http: Arc<serenity::Http>,
@@ -496,6 +649,11 @@ impl MusicManager {
                 // redraw and acted on after it: a queue found empty here is drawn as
                 // "nothing playing" below, and a queue that empties during the redraw is
                 // found empty, and drawn so, by the next cycle.
+                //
+                // Whether a playlist is still being looked up is asked first: it is done
+                // once its last track is in the queue, so the queue looked at after a
+                // "no" already has everything the playlist had to add.
+                let loading = with_manager(|m| m.pending_lookups(&guild_id) > 0).await;
                 let queue_is_empty = match Self::get_call(&ctx, guild_id).await {
                     // Continue if a call handler exists and its queue is not empty.
                     Ok(call_handler) => Some(call_handler.lock().await.queue().is_empty()),
@@ -508,7 +666,7 @@ impl MusicManager {
                         None
                     }
                 };
-                let cycle = UpdateCycle::decide(queue_is_empty);
+                let cycle = UpdateCycle::decide(queue_is_empty, loading);
                 let should_continue = cycle.continues();
 
                 debug!(
@@ -626,17 +784,23 @@ impl MusicManager {
     /// High-level function to process a `/play` request.
     ///
     /// 1. Ensures the bot is joined to the user's voice channel.
-    /// 2. Converts the user's input (URL or search query) into `TrackMetadata`.
-    /// 3. Adds the fetched track(s) to the guild's queue and to its song history.
-    /// 4. Starts the player message update task.
-    /// 5. Returns metadata of the first added track and the total number added.
+    /// 2. Lists the tracks behind the user's input (URL or search query).
+    /// 3. Looks the first track up on YouTube and adds it to the guild's queue and to its
+    ///    song history, so playback starts.
+    /// 4. Leaves the rest of a playlist to a task of its own, which looks the tracks up
+    ///    one at a time and queues each as it is found (see [`Self::load_tracks`]).
+    /// 5. Starts the player message update task.
+    /// 6. Returns what was requested, for the reply.
+    ///
+    /// Nothing here waits for more than one lookup: a playlist of any length takes as
+    /// long to answer as a single track.
     pub async fn process_play_request(
         ctx: &Context,
         guild_id: GuildId,
         channel_id: ChannelId,
         user: &User,
         input: String,
-    ) -> Result<(TrackMetadata, usize), MusicError> {
+    ) -> Result<Requested, MusicError> {
         // Get songbird manager
         let manager = songbird::get(ctx)
             .await
@@ -645,56 +809,185 @@ impl MusicManager {
 
         Self::try_join_voice(ctx, &manager, guild_id, user.id).await?;
 
-        let inputs = Self::query_to_youtube_inputs(&input, &Requester::from(user)).await?;
-        let number_of_tracks = inputs.len();
-        let first_track = inputs[0].clone();
+        let requester = Requester::from(user);
+        let mut pending = VecDeque::from(Self::pending_tracks(&input).await?);
+        let number_of_tracks = pending.len();
+        let first = pending
+            .pop_front()
+            .ok_or_else(|| MusicError::AudioSourceError("Nothing to play was found".to_string()))?;
+        // One request, one time, however long the lookups of a playlist take.
+        let requested_at = chrono::Utc::now().timestamp();
 
-        if let Some(handler_lock) = manager.get(guild_id) {
-            let queue = {
-                let mut handler = handler_lock.lock().await;
-                Self::add_to_queue(ctx, &mut handler, guild_id, inputs).await;
-                handler.queue().clone()
-            };
-            Self::store_queue(guild_id, queue).await;
+        let first = match first.look_up(&requester).await {
+            Ok(metadata) => Some(metadata),
+            // The only track: the request has failed.
+            Err(e) if pending.is_empty() => return Err(e),
+            // One of several: it is left out, like any later track that is not found.
+            Err(e) => {
+                Self::lookup_failed(guild_id, &first, &e).await;
+                None
+            }
+        };
+
+        let call = manager.get(guild_id).ok_or(MusicError::NotConnected)?;
+        let queue = {
+            let mut handler = call.lock().await;
+            if let Some(metadata) = first.clone() {
+                Self::add_to_queue(ctx, &mut handler, guild_id, vec![metadata], requested_at);
+            }
+            handler.queue().clone()
+        };
+        Self::store_queue(guild_id, queue).await;
+
+        if !pending.is_empty() {
+            Self::load_in_background(
+                ctx,
+                manager,
+                call,
+                guild_id,
+                pending,
+                requester,
+                requested_at,
+            )
+            .await;
         }
 
         Self::start_update_task(ctx, ctx.http.clone(), guild_id, channel_id).await;
 
-        Ok((first_track, number_of_tracks))
+        Ok(match first {
+            Some(metadata) if number_of_tracks == 1 => Requested::Track(metadata),
+            _ => Requested::Playlist(number_of_tracks),
+        })
     }
 
-    pub fn play_success_response(metadata: TrackMetadata, number_of_tracks: usize) -> CreateReply {
-        let reply_content = if number_of_tracks > 1 {
-            format!("✅ Added playlist: with {} tracks", number_of_tracks)
-        } else {
-            format!("✅ Added to queue: {}", metadata.title)
+    pub fn play_success_response(requested: Requested) -> CreateReply {
+        let reply_content = match requested {
+            Requested::Track(metadata) => format!("✅ Added to queue: {}", metadata.title),
+            Requested::Playlist(number_of_tracks) => format!(
+                "✅ Adding playlist with {} tracks: each joins the queue as it is found on YouTube",
+                number_of_tracks
+            ),
         };
 
         embedded_messages::generic_success("Music", &reply_content)
     }
 
-    /// Adds the tracks of one request to the end of the guild's music queue, in order,
-    /// and records them in the guild's song history.
+    /// Starts the task that looks up the rest of a playlist (`pending`, in playlist
+    /// order) and queues its tracks on `call`, the guild's voice call.
+    ///
+    /// The lookups take seconds each, so for a long playlist the task runs for minutes.
+    /// It holds no lock while it waits for one, and locks the call only for the moment
+    /// it takes to queue a track.
+    async fn load_in_background(
+        ctx: &Context,
+        songbird: Arc<Songbird>,
+        call: Arc<SerenityMutex<Call>>,
+        guild_id: GuildId,
+        pending: VecDeque<PendingTrack>,
+        requester: Requester,
+        requested_at: i64,
+    ) {
+        let load = Self::begin_load(guild_id, pending.len()).await;
+        let mut target = CallQueue {
+            ctx: ctx.clone(),
+            songbird,
+            call,
+            guild_id,
+            load: load.clone(),
+            requester,
+            requested_at,
+        };
+
+        tokio::spawn(async move {
+            Self::load_tracks(&load, guild_id, pending, &mut target).await;
+            info!(
+                "The lookups of a playlist for guild {} have ended",
+                guild_id
+            );
+        });
+    }
+
+    /// Looks up the tracks of a playlist one at a time, in order, and hands each one
+    /// that is found to `target`, so the queue gets them in playlist order.
+    ///
+    /// * A track whose lookup fails is left out and shown in the player message as a
+    ///   failed track; the tracks behind it are still looked up.
+    /// * Once the playlist is cancelled (see [`Self::cancel_loads`]) nothing more is
+    ///   looked up or queued, not even a track whose lookup was running at the time.
+    ///   Neither is anything once `target` has refused a track.
+    ///
+    /// The lookups are not run side by side on purpose: each is a `yt-dlp` process that
+    /// asks YouTube for a video, and a burst of them invites rate limiting.
+    async fn load_tracks(
+        load: &PlaylistLoad,
+        guild_id: GuildId,
+        pending: impl IntoIterator<Item = PendingTrack>,
+        target: &mut impl PlaylistTarget,
+    ) {
+        for track in pending {
+            if load.is_cancelled() {
+                return;
+            }
+
+            let found = target.look_up(&track).await;
+            // The lookup took seconds: the queue may have been cleared since.
+            if load.is_cancelled() {
+                return;
+            }
+
+            match found {
+                Ok(metadata) => {
+                    if !target.queue(metadata).await {
+                        return;
+                    }
+                }
+                Err(e) => Self::lookup_failed(guild_id, &track, &e).await,
+            }
+
+            // Counted as looked up only now, with the track in the queue or its failure
+            // noted: the player update task relies on that order.
+            load.remaining.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Leaves out a track of a playlist whose lookup on YouTube failed: logs why and
+    /// leaves a note for the player message, as for a track that fails to play.
+    async fn lookup_failed(guild_id: GuildId, track: &PendingTrack, error: &MusicError) {
+        warn!(
+            "Left out a playlist track in guild {}, its lookup failed: name={:?} error={:?}",
+            guild_id,
+            track.name(),
+            error.to_string()
+        );
+
+        Self::record_failure(guild_id, track.name().to_string(), LOOKUP_FAILED).await;
+    }
+
+    /// Adds tracks of one request to the end of the guild's music queue, in order, and
+    /// records them in the guild's song history as requested at `requested_at`.
     ///
     /// Each track's metadata is attached to it as its `user_data`. A track is recorded
     /// once it is in the queue, whether or not it is ever played; a track that cannot be
-    /// queued (its metadata has no URL) is skipped and not recorded. The request's
-    /// tracks are recorded together, so a playlist appears in the history in queue order.
+    /// queued (its metadata has no URL) is skipped and not recorded. A playlist comes
+    /// through here one track at a time, in playlist order, so it appears in the history
+    /// in queue order, all of it with the time of the request.
     ///
     /// Everything that goes into the music queue (`/play`, the search button, autoplay)
     /// comes through here, and nothing else writes to the history, so a track is recorded
     /// exactly once. Text-to-speech clips are played outside the queue and never get here.
     /// Neither does the retry of a failed track (see [`Self::queue_retry`]): its request
     /// is in the history already.
-    pub async fn add_to_queue(
+    ///
+    /// Nothing here waits, so the lock on `call` is held only briefly. In particular
+    /// the tracks are queued with their preload time given: `Call::enqueue` would run
+    /// `yt-dlp` once per track to find it, with the call locked all the while.
+    pub fn add_to_queue(
         ctx: &Context,
         call: &mut Call,
         guild_id: GuildId,
         tracks: Vec<TrackMetadata>,
+        requested_at: i64,
     ) {
-        // One request, one time: taken before the tracks are handed to Songbird, which
-        // can take a while for a long playlist.
-        let requested_at = chrono::Utc::now().timestamp();
         let mut queued = Vec::with_capacity(tracks.len());
 
         for (metadata, mut track) in Self::queue_tracks(tracks) {
@@ -707,7 +1000,7 @@ impl MusicManager {
                 metadata.clone(),
                 Attempt::First,
             );
-            call.enqueue(track).await;
+            call.enqueue_with_preload(track, Self::preload_time(metadata.duration));
             // In the queue now, so it belongs in the history.
             queued.push(metadata);
         }
@@ -759,8 +1052,8 @@ impl MusicManager {
     ///
     /// Songbird attaches the handlers that advance its queue only to a track that goes
     /// through `enqueue`, which also puts the track at the back. So the retry is queued
-    /// that way first, with the preload time given (`Call::enqueue` would run `yt-dlp`
-    /// to find it), and is then moved into place.
+    /// that way first, with the preload time given as in [`Self::add_to_queue`], and is
+    /// then moved into place.
     pub(super) fn queue_retry(
         call: &mut Call,
         failed: &TrackHandle,
@@ -868,17 +1161,16 @@ impl MusicManager {
         });
     }
 
+    /// Lists the tracks behind the user's input, without looking any of them up.
+    ///
     /// If it's a URL, it iterates through `AUDIO_APIS` to find a handler.
-    /// If it's not a URL, it performs a YouTube search.
-    async fn query_to_youtube_inputs(
-        input: &String,
-        requester: &Requester,
-    ) -> Result<Vec<TrackMetadata>, MusicError> {
+    /// If it's not a URL, it is one track: the first result of a YouTube search.
+    async fn pending_tracks(input: &str) -> Result<Vec<PendingTrack>, MusicError> {
         match input {
             url if AudioSource::is_url(url) => {
                 for api_handler in AUDIO_APIS.iter() {
                     if api_handler.is_valid_url(url) {
-                        return api_handler.get_metadata(url, requester).await;
+                        return api_handler.get_tracks(url).await;
                     }
                 }
                 Err(MusicError::AudioSourceError(format!(
@@ -886,11 +1178,7 @@ impl MusicManager {
                     url
                 )))
             }
-            query => {
-                let mut metadata = YoutubeApi::from_search(query)?;
-                metadata.set_requester(requester);
-                Ok(vec![metadata])
-            }
+            query => Ok(vec![PendingTrack::search(query)]),
         }
     }
 
@@ -966,28 +1254,42 @@ mod tests {
 
     #[test]
     fn test_update_cycle_with_tracks_queued_redraws_and_continues() {
-        let cycle = UpdateCycle::decide(Some(false));
+        for loading in [false, true] {
+            let cycle = UpdateCycle::decide(Some(false), loading);
 
-        assert!(cycle.redraws());
-        assert!(cycle.continues());
+            assert!(cycle.redraws());
+            assert!(cycle.continues());
+        }
     }
 
     /// The last redraw is what replaces the finished track with "nothing playing".
     #[test]
     fn test_update_cycle_with_an_empty_queue_redraws_once_more_and_stops() {
-        let cycle = UpdateCycle::decide(Some(true));
+        let cycle = UpdateCycle::decide(Some(true), false);
 
         assert!(cycle.redraws());
         assert!(!cycle.continues());
     }
 
+    /// The queue can run empty before the rest of a playlist is looked up. The task
+    /// must not stop then: nothing would start it again when the next track is queued.
+    #[test]
+    fn test_update_cycle_with_an_empty_queue_continues_while_a_playlist_is_looked_up() {
+        let cycle = UpdateCycle::decide(Some(true), true);
+
+        assert!(cycle.redraws());
+        assert!(cycle.continues());
+    }
+
     /// Without a voice call the player message is gone: a redraw would post a new one.
     #[test]
     fn test_update_cycle_without_a_call_stops_without_a_redraw() {
-        let cycle = UpdateCycle::decide(None);
+        for loading in [false, true] {
+            let cycle = UpdateCycle::decide(None, loading);
 
-        assert!(!cycle.redraws());
-        assert!(!cycle.continues());
+            assert!(!cycle.redraws());
+            assert!(!cycle.continues());
+        }
     }
 
     #[tokio::test]
@@ -1280,6 +1582,269 @@ mod tests {
         assert_eq!(shown_after(119).await, 1);
         assert_eq!(shown_after(120).await, 0);
         MusicManager::drop_all(&guild_id).await;
+    }
+
+    /// Test helper: a [`PlaylistTarget`] that finds tracks by their name alone and
+    /// queues them on a voice call that is not connected to anything.
+    struct TestTarget {
+        guild_id: GuildId,
+        call: Call,
+        /// The names of the tracks whose lookup fails.
+        not_found: Vec<&'static str>,
+        /// The name of the track during whose lookup the guild's queue is cleared.
+        cleared_during: Option<&'static str>,
+        /// How many tracks the queue takes before it refuses the next one.
+        takes: usize,
+        /// What was looked up, in order: the track's name, and how many lookups the
+        /// player message counted as outstanding at that time.
+        looked_up: std::sync::Mutex<Vec<(String, usize)>>,
+    }
+
+    impl TestTarget {
+        fn new(guild_id: GuildId) -> Self {
+            Self {
+                guild_id,
+                call: unconnected_call(),
+                not_found: Vec::new(),
+                cleared_during: None,
+                takes: usize::MAX,
+                looked_up: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        /// The names of the tracks that were looked up, in order.
+        fn looked_up(&self) -> Vec<String> {
+            let looked_up = self.looked_up.lock().unwrap();
+            looked_up.iter().map(|(name, _)| name.clone()).collect()
+        }
+    }
+
+    impl PlaylistTarget for TestTarget {
+        async fn look_up(&self, track: &PendingTrack) -> Result<TrackMetadata, MusicError> {
+            let name = track.name();
+            let outstanding = with_manager(|m| m.pending_lookups(&self.guild_id)).await;
+            self.looked_up
+                .lock()
+                .unwrap()
+                .push((name.to_string(), outstanding));
+
+            if self.cleared_during == Some(name) {
+                MusicManager::cancel_loads(&self.guild_id).await;
+            }
+
+            if self.not_found.contains(&name) {
+                Err(MusicError::AudioSourceError("no results".to_string()))
+            } else {
+                Ok(requested_track(name))
+            }
+        }
+
+        async fn queue(&mut self, metadata: TrackMetadata) -> bool {
+            if self.takes == 0 {
+                return false;
+            }
+            self.takes -= 1;
+
+            let track = MusicManager::track_for(&Arc::new(metadata)).expect("has a URL");
+            self.call.enqueue_with_preload(track, None);
+            true
+        }
+    }
+
+    /// Test helper: a playlist of tracks that are searched for by these names.
+    fn playlist(names: &[&str]) -> Vec<PendingTrack> {
+        names
+            .iter()
+            .map(|name| PendingTrack::search(name))
+            .collect()
+    }
+
+    /// Test helper: looks up `names` as a playlist of the target's guild.
+    async fn load_playlist(target: &mut TestTarget, names: &[&str]) {
+        let guild_id = target.guild_id;
+        let load = MusicManager::begin_load(guild_id, names.len()).await;
+        MusicManager::load_tracks(&load, guild_id, playlist(names), target).await;
+    }
+
+    #[tokio::test]
+    async fn test_playlist_is_queued_in_playlist_order() {
+        let mut target = TestTarget::new(GuildId::new(201));
+
+        load_playlist(&mut target, &["first", "second", "third", "fourth"]).await;
+
+        assert_eq!(
+            queued_titles(&target.call),
+            ["first", "second", "third", "fourth"]
+        );
+    }
+
+    /// One lookup at a time: a track is in the queue before the next one is looked up,
+    /// and the player message counts down the lookups that are left.
+    #[tokio::test]
+    async fn test_playlist_is_looked_up_one_track_at_a_time() {
+        let guild_id = GuildId::new(202);
+        let mut target = TestTarget::new(guild_id);
+
+        load_playlist(&mut target, &["first", "second", "third"]).await;
+
+        let looked_up = target.looked_up.lock().unwrap().clone();
+        assert_eq!(
+            looked_up,
+            [
+                ("first".to_string(), 3),
+                ("second".to_string(), 2),
+                ("third".to_string(), 1)
+            ]
+        );
+        assert_eq!(with_manager(|m| m.pending_lookups(&guild_id)).await, 0);
+    }
+
+    /// A track that is not found is left out and shown like a track that failed to
+    /// play. The tracks behind it are still looked up and queued.
+    #[tokio::test]
+    async fn test_track_that_is_not_found_does_not_stop_the_playlist() {
+        let guild_id = GuildId::new(203);
+        let mut target = TestTarget::new(guild_id);
+        target.not_found = vec!["second", "fourth"];
+
+        load_playlist(
+            &mut target,
+            &["first", "second", "third", "fourth", "fifth"],
+        )
+        .await;
+
+        assert_eq!(queued_titles(&target.call), ["first", "third", "fifth"]);
+        assert_eq!(target.looked_up().len(), 5);
+
+        MusicManager::store_queue(guild_id, TrackQueue::default()).await;
+        assert_eq!(
+            player_description(guild_id).await,
+            "**🔇 Nothing playing or queued.**\n\n\
+             ⚠️ Couldn't play **second**: it couldn't be found on YouTube.\n\
+             ⚠️ Couldn't play **fourth**: it couldn't be found on YouTube.\n"
+        );
+        MusicManager::drop_all(&guild_id).await;
+    }
+
+    /// The queue is cleared (the bot is ejected or leaves) while the third track is
+    /// looked up: that track is found, but not queued, and the rest is not looked up.
+    #[tokio::test]
+    async fn test_cleared_queue_gets_no_more_tracks_of_a_playlist() {
+        let mut target = TestTarget::new(GuildId::new(204));
+        target.cleared_during = Some("third");
+
+        load_playlist(
+            &mut target,
+            &["first", "second", "third", "fourth", "fifth"],
+        )
+        .await;
+
+        assert_eq!(queued_titles(&target.call), ["first", "second"]);
+        assert_eq!(target.looked_up(), ["first", "second", "third"]);
+    }
+
+    /// A track that is not found while the queue is cleared is not reported either:
+    /// the failure would outlive the session it belongs to.
+    #[tokio::test]
+    async fn test_cleared_queue_gets_no_failure_of_a_playlist() {
+        let guild_id = GuildId::new(205);
+        let mut target = TestTarget::new(guild_id);
+        target.cleared_during = Some("first");
+        target.not_found = vec!["first"];
+
+        load_playlist(&mut target, &["first", "second"]).await;
+
+        assert_eq!(target.looked_up(), ["first"]);
+        let data = MusicManager::get_player_message_data(&guild_id).await;
+        assert!(data.failures.is_empty());
+    }
+
+    /// The real queue refuses a track when the bot has left its voice call: the
+    /// playlist ends there.
+    #[tokio::test]
+    async fn test_playlist_ends_when_the_queue_takes_no_more() {
+        let mut target = TestTarget::new(GuildId::new(206));
+        target.takes = 2;
+
+        load_playlist(&mut target, &["first", "second", "third", "fourth"]).await;
+
+        assert_eq!(queued_titles(&target.call), ["first", "second"]);
+        assert_eq!(target.looked_up(), ["first", "second", "third"]);
+    }
+
+    /// Leaving the voice channel ends with `drop_all`: playlists must not survive it.
+    #[tokio::test]
+    async fn test_drop_all_cancels_the_playlists_of_the_guild_only() {
+        let (guild_id, other_guild_id) = (GuildId::new(207), GuildId::new(208));
+        let load = MusicManager::begin_load(guild_id, 4).await;
+        let other_load = MusicManager::begin_load(other_guild_id, 2).await;
+
+        MusicManager::drop_all(&guild_id).await;
+
+        assert!(load.is_cancelled());
+        assert!(!other_load.is_cancelled());
+        assert_eq!(with_manager(|m| m.pending_lookups(&guild_id)).await, 0);
+        assert_eq!(
+            with_manager(|m| m.pending_lookups(&other_guild_id)).await,
+            2
+        );
+    }
+
+    /// A playlist counts as being looked up for as long as its task holds it, and two
+    /// playlists of a guild add up.
+    #[tokio::test]
+    async fn test_pending_lookups_follow_the_playlists_that_are_alive() {
+        let guild_id = GuildId::new(209);
+        let first = MusicManager::begin_load(guild_id, 4).await;
+        let second = MusicManager::begin_load(guild_id, 3).await;
+        assert_eq!(with_manager(|m| m.pending_lookups(&guild_id)).await, 7);
+
+        drop(first);
+        assert_eq!(with_manager(|m| m.pending_lookups(&guild_id)).await, 3);
+
+        drop(second);
+        assert_eq!(with_manager(|m| m.pending_lookups(&guild_id)).await, 0);
+    }
+
+    /// The idle message says that tracks are on their way: the first tracks of a
+    /// playlist may not have been found, or may have been skipped already.
+    #[tokio::test]
+    async fn test_idle_player_shows_the_lookups_that_are_left() {
+        let guild_id = GuildId::new(210);
+        MusicManager::store_queue(guild_id, TrackQueue::default()).await;
+        let load = MusicManager::begin_load(guild_id, 12).await;
+
+        assert_eq!(
+            player_description(guild_id).await,
+            "**🔇 Nothing playing or queued.**\n⏳ Looking up 12 more tracks…\n"
+        );
+
+        drop(load);
+        MusicManager::drop_all(&guild_id).await;
+    }
+
+    /// Test helper: the description of the reply to a `/play`.
+    fn play_reply(requested: Requested) -> String {
+        let reply = MusicManager::play_success_response(requested);
+        let embed = serde_json::to_value(&reply.embeds[0]).expect("serializable");
+        embed["description"].as_str().expect("is set").to_string()
+    }
+
+    #[test]
+    fn test_play_reply_names_a_single_track() {
+        assert_eq!(
+            play_reply(Requested::Track(requested_track("abc"))),
+            "✅ Added to queue: abc"
+        );
+    }
+
+    /// A playlist is answered before its tracks are in the queue, and says so.
+    #[test]
+    fn test_play_reply_for_a_playlist_says_its_tracks_are_on_their_way() {
+        assert_eq!(
+            play_reply(Requested::Playlist(100)),
+            "✅ Adding playlist with 100 tracks: each joins the queue as it is found on YouTube"
+        );
     }
 
     #[test]
