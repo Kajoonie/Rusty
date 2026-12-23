@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+/// Leaves the voice channel once the bot is alone in it.
+pub(crate) mod auto_leave;
 /// Manages the autoplay state for guilds.
 pub(crate) mod autoplay_manager;
 /// Defines the button components used for music controls.

@@ -1,5 +1,5 @@
 //! This module handles Discord gateway events: interactions and, for the music
-//! feature, newly posted messages.
+//! feature, newly posted messages and voice state changes.
 
 #[cfg(feature = "music")]
 use serenity::all::ComponentInteraction;
@@ -7,12 +7,14 @@ use serenity::async_trait;
 use serenity::model::application::Interaction;
 #[cfg(feature = "music")]
 use serenity::model::channel::Message;
+#[cfg(feature = "music")]
+use serenity::model::voice::VoiceState;
 use serenity::prelude::*;
 #[cfg(feature = "music")]
 use tracing::error;
 
 #[cfg(feature = "music")]
-use crate::commands::music::utils::{component_handlers, player_repost};
+use crate::commands::music::utils::{auto_leave, component_handlers, player_repost};
 
 /// The main event handler struct for the bot.
 ///
@@ -47,6 +49,17 @@ impl serenity::prelude::EventHandler for Handler {
     async fn message(&self, _ctx: Context, new_message: Message) {
         if let Some(guild_id) = new_message.guild_id {
             player_repost::record_message(guild_id, new_message.channel_id, new_message.id);
+        }
+    }
+
+    /// Called when someone, the bot included, joins, leaves or moves between voice
+    /// channels. The cache already has the new state.
+    ///
+    /// Lets the bot leave its voice channel once it is alone there.
+    #[cfg(feature = "music")]
+    async fn voice_state_update(&self, ctx: Context, _old: Option<VoiceState>, new: VoiceState) {
+        if let Some(guild_id) = new.guild_id {
+            auto_leave::voice_state_changed(&ctx, guild_id);
         }
     }
 }

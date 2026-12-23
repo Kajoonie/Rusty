@@ -35,6 +35,7 @@ Rusty offers a range of functionalities powered by different command modules:
     - Toggle autoplay for related songs based on YouTube recommendations (`/autoplay`).
     - Control playback with embedded button controls for easier management.
     - The player message shows who requested the current track and each track waiting in the queue.
+    - Rusty leaves the voice channel by itself, as if ejected, once no one but bots has been in it for 30 seconds. This also applies when it joined for text-to-speech.
 - **Text-to-Speech (`tts` module):**
     - Speak text in your voice channel with DECtalk, the voice from Moonbase Alpha (`/say`).
     - DECtalk's inline commands work, e.g. `[:nh]`, `[:rate 300]`, `[:t430,500]`, `[dah<600,20>]`.
