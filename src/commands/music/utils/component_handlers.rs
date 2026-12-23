@@ -114,6 +114,15 @@ pub(super) async fn leave_and_clean_up(
     // Clone HTTP client for potential direct message deletion.
     let http = ctx.http.clone(); // Get http client reference
 
+    // Stop the playlists that are still being looked up, so that none of their tracks
+    // is queued behind the clearing of the queue. A track that is being queued at this
+    // very moment has the call locked: once the call is free it is in the queue, and
+    // is cleared with the rest.
+    MusicManager::cancel_loads(&guild_id).await;
+    if let Ok(call) = MusicManager::get_call(ctx, guild_id).await {
+        drop(call.lock().await);
+    }
+
     // Stop playback and clear the queue.
     if let Some(queue) = MusicManager::get_queue(&guild_id).await {
         queue.stop();
@@ -257,8 +266,8 @@ async fn handle_search(
         .await
         {
             // On success, send an ephemeral followup with the result.
-            Ok((metadata, number_of_tracks)) => {
-                let response = MusicManager::play_success_response(metadata, number_of_tracks);
+            Ok(requested) => {
+                let response = MusicManager::play_success_response(requested);
 
                 interaction
                     .create_followup(

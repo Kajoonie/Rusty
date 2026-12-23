@@ -11,7 +11,8 @@ use tracing::info;
 ///
 /// Supports YouTube URLs, Spotify URLs (if feature enabled), and general search terms
 /// which will be searched on YouTube. Handles joining the voice channel if necessary.
-/// Delegates processing to `MusicManager::process_play_request`.
+/// Delegates processing to `MusicManager::process_play_request`, which answers once the
+/// first track is queued: the rest of a playlist follows in the background.
 #[poise::command(slash_command, prefix_command, category = "Music")]
 pub async fn play(
     ctx: Context<'_>,
@@ -36,13 +37,10 @@ pub async fn play(
     )
     .await
     {
-        Ok((metadata, number_of_tracks)) => {
-            // On success, send a confirmation message (e.g., 'Added X tracks to queue').
-            ctx.send(MusicManager::play_success_response(
-                metadata,
-                number_of_tracks,
-            ))
-            .await?;
+        Ok(requested) => {
+            // On success, send a confirmation message (e.g., 'Added to queue: X').
+            ctx.send(MusicManager::play_success_response(requested))
+                .await?;
         }
         Err(e) => {
             // On error, send a generic error message.

@@ -39,6 +39,8 @@ pub struct PlayerMessageData {
     pub repeat_state: RepeatState,
     /// Tracks that could not be played a moment ago, oldest first.
     pub failures: Vec<TrackFailure>,
+    /// How many tracks of a playlist are still to be looked up before they join the queue.
+    pub pending_lookups: usize,
 }
 
 /// Generates a simple text-based progress bar string.
@@ -153,6 +155,16 @@ fn format_failures(failures: &[TrackFailure]) -> String {
             .push_line(format!(": {}.", failure.reason));
     }
     section.build()
+}
+
+/// Formats the line that says a playlist is still being looked up, e.g.
+/// `⏳ Looking up 63 more tracks…`. Empty when none is.
+fn format_pending_lookups(pending: usize) -> String {
+    match pending {
+        0 => String::new(),
+        1 => "⏳ Looking up 1 more track…\n".to_string(),
+        _ => format!("⏳ Looking up {pending} more tracks…\n"),
+    }
 }
 
 /// Formats the "Upcoming Tracks" section of the player message.
@@ -280,6 +292,9 @@ pub async fn music_player_message(guild_id: GuildId) -> Result<CreateReply, Musi
                     description.push_str("**Queue:** Empty\n");
                 }
 
+                // Say that more tracks are on their way while a playlist is looked up.
+                description.push_str(&format_pending_lookups(data.pending_lookups));
+
                 // Say which tracks could not be played. Before the upcoming tracks, which
                 // get the room that is left.
                 description.push_str(&format_failures(&data.failures));
@@ -319,9 +334,10 @@ pub async fn music_player_message(guild_id: GuildId) -> Result<CreateReply, Musi
 
     if no_track {
         // Set description for when nothing is playing. A track that could not be played
-        // may be why.
+        // may be why, and tracks of a playlist may still be on their way.
         embed = embed.description(format!(
-            "**🔇 Nothing playing or queued.**\n{}",
+            "**🔇 Nothing playing or queued.**\n{}{}",
+            format_pending_lookups(data.pending_lookups),
             format_failures(&data.failures)
         ));
     }
@@ -446,6 +462,16 @@ mod tests {
             requested_by: Some("alice".to_string()),
             requested_by_id: Some(UserId::new(42)),
         }
+    }
+
+    #[test]
+    fn test_format_pending_lookups_counts_the_tracks_on_their_way() {
+        assert_eq!(format_pending_lookups(0), "");
+        assert_eq!(format_pending_lookups(1), "⏳ Looking up 1 more track…\n");
+        assert_eq!(
+            format_pending_lookups(63),
+            "⏳ Looking up 63 more tracks…\n"
+        );
     }
 
     /// Test helper: the same track as queued by autoplay, which has a name but no user.
